@@ -2756,6 +2756,14 @@ function getCoreData(sessionToken) {
   const isVerifiedAdmin = Boolean(verifiedSession && verifiedSession.role === 'ADMIN');
   const defaultRange = getDefaultRecentDateRange_(DEFAULT_HISTORY_WINDOW_DAYS_);
   const core = readCoreOperationalData_(ss, isVerifiedAdmin, defaultRange, Boolean(verifiedSession));
+  // Dashboard memakai ceklis harian (panel Chiller, heatmap, KPI) sejak
+  // tampilan pertama; tanpa ini panel tampil 0/87 dan data terasa basi
+  // sampai modul aset yang berat selesai termuat.
+  core.dailyChecklistRecords = readDailyChecklistByDateRange_(
+    ss,
+    defaultRange.startDate,
+    defaultRange.endDate
+  );
   core.lazyMode = true;
   return core;
 }
@@ -6550,6 +6558,232 @@ function isEligiblePlnChecklist_(obj) {
   return !isNaN(wbp) && !isNaN(lwbp) && !(wbp <= 0 && lwbp <= 0);
 }
 
+// --- Pengaman + hitung ulang turunan PLN Meter (kasus 29 Des 2026) ---
+// Stand total pernah terisi ke kolom LWBP dan lolos label Normal dengan
+// selisih 2483,44 / biaya Rp4,75 miliar; turunan entri berikutnya juga tidak
+// terhitung ulang sesudah edit. Server sekarang menghitung ulang turunan
+// dari sheet lengkap (referensi = entri PLN terakhir sebelum entri ini
+// menurut tanggal, urutan shift, lalu createdAt) dan menolak lonjakan /
+// stand mundur yang belum dikonfirmasi eksplisit di form.
+function plnShiftOrderGas_(shift) {
+  var s = String(shift || '').trim().toLowerCase();
+  if (s.indexOf('harian') === 0 || s.indexOf('1x') !== -1 || s.indexOf('pagi') === 0 || s === 'pa') return 1;
+  if (s.indexOf('siang') === 0 || s === 'si') return 2;
+  if (s.indexOf('malam') === 0 || s === 'ma') return 3;
+  return 0;
+}
+
+function plnSortKeyGas_(obj) {
+  var created = Number(obj && obj.createdAt) || 0;
+  var stamp = ('0000000000000' + created).slice(-13);
+  return formatSheetDate_(obj && obj.tanggal) + '|' + plnShiftOrderGas_(obj && obj.shift) + '|' + stamp;
+}
+
+function plnRound2Gas_(n) {
+  return Math.round((n + Math.pow(2, -52)) * 100) / 100;
+}
+
+function plnStandGas_(detail, key) {
+  if (!detail || detail[key] === undefined || detail[key] === null || String(detail[key]).trim() === '') return NaN;
+  return parseLocaleDecimalGas_(detail[key]);
+}
+
+// Rumus sama persis pratinjau frontend (Qg): faktor 2000, tarif WBP
+// 1433,25 dan LWBP 955,5.
+function plnDerivedDetailGas_(detail, prevObj) {
+  var out = {};
+  var src = (detail && typeof detail === 'object') ? detail : {};
+  Object.keys(src).forEach(function (k) { out[k] = src[k]; });
+  var wbp = plnStandGas_(src, 'kwh_wbp');
+  var lwbp = plnStandGas_(src, 'kwh_lwbp');
+  var kvarh = plnStandGas_(src, 'kwh_kvarh');
+  var prevDetail = (prevObj && prevObj.detail && typeof prevObj.detail === 'object') ? prevObj.detail : null;
+  var pWbp = prevDetail ? plnStandGas_(prevDetail, 'kwh_wbp') : NaN;
+  var pLwbp = prevDetail ? plnStandGas_(prevDetail, 'kwh_lwbp') : NaN;
+  var pKvarh = prevDetail ? plnStandGas_(prevDetail, 'kwh_kvarh') : NaN;
+  out.tot_kwh = (!isNaN(wbp) || !isNaN(lwbp))
+    ? plnRound2Gas_((isNaN(wbp) ? 0 : wbp) + (isNaN(lwbp) ? 0 : lwbp)) : '';
+  var dWbp = isNaN(wbp) ? null : (isNaN(pWbp) ? 0 : plnRound2Gas_(wbp - pWbp));
+  var dLwbp = isNaN(lwbp) ? null : (isNaN(pLwbp) ? 0 : plnRound2Gas_(lwbp - pLwbp));
+  var dKvarh = isNaN(kvarh) ? null : (isNaN(pKvarh) ? 0 : plnRound2Gas_(kvarh - pKvarh));
+  out.selisih_wbp = dWbp === null ? '' : dWbp;
+  out.selisih_lwbp = dLwbp === null ? '' : dLwbp;
+  out.selisih_kvarh = dKvarh === null ? '' : dKvarh;
+  if (dWbp !== null || dLwbp !== null) {
+    out.selisih_tot = plnRound2Gas_((dWbp || 0) + (dLwbp || 0));
+    out.tot_biaya = Math.round((dWbp || 0) * 2000 * 1433.25 + (dLwbp || 0) * 2000 * 955.5);
+  } else {
+    out.selisih_tot = '';
+    out.tot_biaya = '';
+  }
+  return out;
+}
+
+function plnGapDaysGas_(obj, prevObj) {
+  var a = formatSheetDate_(prevObj && prevObj.tanggal);
+  var b = formatSheetDate_(obj && obj.tanggal);
+  var ma = a.match(/^(\d{4})-(\d{2})-(\d{2})/);
+  var mb = b.match(/^(\d{4})-(\d{2})-(\d{2})/);
+  var days = 0.34;
+  if (ma && mb) {
+    days = (Date.UTC(Number(mb[1]), Number(mb[2]) - 1, Number(mb[3])) -
+      Date.UTC(Number(ma[1]), Number(ma[2]) - 1, Number(ma[3]))) / 86400000;
+    days += (plnShiftOrderGas_(obj.shift) - plnShiftOrderGas_(prevObj.shift)) / 3;
+  }
+  return Math.max(0.34, days);
+}
+
+// Ambang dari pola normal teramati: total ±2,2-2,5 per shift, ±6,5-7,2 per
+// hari. Batas longgar (total maks 15/hari) agar hari kosong tidak ditolak,
+// tetapi lonjakan ratusan/ribuan dan stand mundur selalu tertahan.
+function plnGuardIssuesGas_(obj, prevObj) {
+  var issues = [];
+  if (!obj || !prevObj) return issues;
+  var detail = (obj.detail && typeof obj.detail === 'object') ? obj.detail : {};
+  var prevDetail = (prevObj.detail && typeof prevObj.detail === 'object') ? prevObj.detail : {};
+  var gap = plnGapDaysGas_(obj, prevObj);
+  var fields = [
+    { key: 'kwh_wbp', label: 'Stand kWh WBP', maxPerDay: 8, minMax: 5 },
+    { key: 'kwh_lwbp', label: 'Stand kWh LWBP', maxPerDay: 12, minMax: 8 },
+    { key: 'kwh_kvarh', label: 'Stand kVArh', maxPerDay: 10, minMax: 10 }
+  ];
+  var deltas = {};
+  fields.forEach(function (f) {
+    var cur = plnStandGas_(detail, f.key);
+    var prev = plnStandGas_(prevDetail, f.key);
+    if (isNaN(cur) || isNaN(prev)) return;
+    var delta = plnRound2Gas_(cur - prev);
+    deltas[f.key] = delta;
+    if (delta < -0.005) {
+      issues.push({ key: f.key, label: f.label, prev: prev, cur: cur, delta: delta, reason: 'mundur' });
+    } else if (delta > Math.max(f.minMax, gap * f.maxPerDay)) {
+      issues.push({ key: f.key, label: f.label, prev: prev, cur: cur, delta: delta, reason: 'lonjakan' });
+    }
+  });
+  if (deltas.kwh_wbp !== undefined && deltas.kwh_lwbp !== undefined) {
+    var totDelta = plnRound2Gas_(deltas.kwh_wbp + deltas.kwh_lwbp);
+    if (totDelta > Math.max(10, gap * 15) && issues.length === 0) {
+      issues.push({ key: 'selisih_tot', label: 'Selisih total WBP+LWBP', prev: '', cur: '', delta: totDelta, reason: 'lonjakan' });
+    }
+  }
+  // Dugaan stand total terisi ke satu kolom: nilai kolom ≈ total sebelumnya
+  // dan dugaan maksudnya = nilai kolom - kolom lain saat ini.
+  var curWbp = plnStandGas_(detail, 'kwh_wbp');
+  var curLwbp = plnStandGas_(detail, 'kwh_lwbp');
+  var prevWbp = plnStandGas_(prevDetail, 'kwh_wbp');
+  var prevLwbp = plnStandGas_(prevDetail, 'kwh_lwbp');
+  issues.forEach(function (issue) {
+    if (issue.reason !== 'lonjakan') return;
+    if (issue.key === 'kwh_lwbp' && !isNaN(curWbp) && !isNaN(prevWbp) && !isNaN(prevLwbp)) {
+      var guessLwbp = plnRound2Gas_(curLwbp - curWbp);
+      if (guessLwbp >= prevLwbp - 0.005 && guessLwbp - prevLwbp <= Math.max(8, gap * 12)) {
+        issue.guess = guessLwbp;
+        issue.guessNote = 'Dugaan yang dimaksud adalah stand total dikurangi WBP';
+      }
+    }
+    if (issue.key === 'kwh_wbp' && !isNaN(curLwbp) && !isNaN(prevWbp) && !isNaN(prevLwbp)) {
+      var guessWbp = plnRound2Gas_(curWbp - curLwbp);
+      if (guessWbp >= prevWbp - 0.005 && guessWbp - prevWbp <= Math.max(5, gap * 8)) {
+        issue.guess = guessWbp;
+        issue.guessNote = 'Dugaan yang dimaksud adalah stand total dikurangi LWBP';
+      }
+    }
+    if (issue.guess === undefined && issue.cur !== '') {
+      [10, 100].forEach(function (div) {
+        if (issue.guess !== undefined) return;
+        var scaled = plnRound2Gas_(issue.cur / div);
+        if (scaled >= issue.prev - 0.005 && scaled - issue.prev <= Math.max(8, gap * 12)) {
+          issue.guess = scaled;
+          issue.guessNote = 'Dugaan salah desimal (dibagi ' + div + ')';
+        }
+      });
+    }
+  });
+  return issues;
+}
+
+function plnFmtGas_(n) {
+  if (n === '' || n === undefined || n === null || isNaN(Number(n))) return '-';
+  var parts = Number(n).toFixed(2).split('.');
+  parts[0] = parts[0].replace(/\B(?=(\d{3})+(?!\d))/g, '.');
+  return parts.join(',');
+}
+
+function plnGuardMessageGas_(obj, prevObj, issues) {
+  var detail = (obj && obj.detail) || {};
+  var derived = plnDerivedDetailGas_(detail, prevObj);
+  var lines = ['Angka PLN Meter tidak wajar dibanding entri sebelumnya (' +
+    formatSheetDate_(prevObj && prevObj.tanggal) + ' shift ' + String((prevObj && prevObj.shift) || '') + '):'];
+  (issues || []).forEach(function (issue) {
+    var line = '- ' + issue.label + ': sebelumnya ' + plnFmtGas_(issue.prev) +
+      ', dimasukkan ' + plnFmtGas_(issue.cur) + ', selisih ' + plnFmtGas_(issue.delta) +
+      (issue.reason === 'mundur' ? ' (stand mundur)' : ' (lonjakan jauh di luar pola normal)');
+    if (issue.guess !== undefined) {
+      line += '. ' + (issue.guessNote || 'Dugaan maksud') + ': ' + plnFmtGas_(issue.guess);
+    }
+    lines.push(line);
+  });
+  lines.push('Selisih total yang akan tersimpan: ' + plnFmtGas_(derived.selisih_tot) +
+    ' (estimasi biaya Rp' + Number(derived.tot_biaya || 0).toLocaleString('id-ID') + ').');
+  lines.push('Periksa kembali foto/angka meter. Bila memang benar, konfirmasi eksplisit diperlukan dan entri ditandai Abnormal.');
+  return lines.join('\n');
+}
+
+// Hitung ulang turunan seluruh rantai PLN pada baris sheet (in-place pada
+// array values). Hanya detail turunan + label kondisi yang disentuh; input
+// stand, PIC, jam beku, foto, remarks, createdAt tidak diubah. Mengembalikan
+// indeks baris (0-based pada values) yang berubah agar pemanggil menulisnya.
+function recomputePlnChainRowsGas_(values) {
+  var entries = [];
+  for (var i = 1; i < values.length; i++) {
+    if (!values[i][0]) continue;
+    if (String(values[i][6] || '') !== 'PLN_METER') continue;
+    if (String(values[i][13] || '').toLowerCase() === 'true') continue;
+    var obj = dailyChecklistRowToObj_(values[i]);
+    if (!formatSheetDate_(obj.tanggal)) continue;
+    entries.push({ idx: i, obj: obj });
+  }
+  entries.sort(function (a, b) {
+    var ka = plnSortKeyGas_(a.obj);
+    var kb = plnSortKeyGas_(b.obj);
+    return ka < kb ? -1 : ka > kb ? 1 : a.idx - b.idx;
+  });
+  var changed = [];
+  var prev = null;
+  entries.forEach(function (entry) {
+    var row = values[entry.idx];
+    var detail = entry.obj.detail || {};
+    var issues = plnGuardIssuesGas_(entry.obj, prev);
+    var nextDetail = plnDerivedDetailGas_(detail, prev);
+    if (issues.length > 0) {
+      nextDetail.pln_guard_reasons = issues.map(function (issue) {
+        return issue.label + ' ' + issue.reason + ' ' + issue.delta;
+      }).join('; ');
+    } else {
+      delete nextDetail.pln_guard_reasons;
+      delete nextDetail.pln_guard_confirmed;
+    }
+    var status = String(row[7] || 'Normal');
+    if (issues.length > 0) {
+      status = 'Abnormal';
+    } else if (status.trim().toLowerCase() === 'abnormal' && detail.pln_guard_reasons) {
+      // Abnormal yang berasal dari guard dan kini sudah wajar kembali Normal;
+      // Abnormal manual petugas (tanpa jejak guard) tidak diturunkan.
+      status = 'Normal';
+    }
+    var nextJson = JSON.stringify(nextDetail);
+    if (nextJson !== String(row[12] || '') || status !== String(row[7] || 'Normal')) {
+      row[12] = nextJson;
+      row[7] = status;
+      entry.obj.detail = nextDetail;
+      entry.obj.statusKondisi = status;
+      changed.push(entry.idx);
+    }
+    prev = entry.obj;
+  });
+  return changed;
+}
+
 function reconcileKwhAutoForDate_(ss, tanggal) {
   var dateKey = formatSheetDate_(tanggal);
   if (!dateKey) return;
@@ -6749,6 +6983,7 @@ function saveDailyChecklistRecord(obj, actorRole) {
       }
     }
 
+    const prevChecklistObj = matchedIdx > -1 ? dailyChecklistRowToObj_(data[matchedIdx]) : null;
     const effectiveId = matchedIdx > -1 ? String(data[matchedIdx][0]) : String(obj.id);
     // Data lama yang hanya punya kolom jam (createdAt kosong) dipertahankan
     // apa adanya; selain itu waktu dibuat dari perangkat divalidasi dan
@@ -6827,11 +7062,63 @@ function saveDailyChecklistRecord(obj, actorRole) {
       jamVal
     ];
 
+    // Pengaman PLN: stand mundur/lonjakan jauh ditolak server kecuali form
+    // sudah menampilkan angka sebelumnya, angka dimasukkan, dan dugaan
+    // maksud lalu petugas mengonfirmasi eksplisit (pln_guard_confirmed).
+    if (kategoriVal === 'PLN_METER' && !obj.isExample) {
+      var candidatePln = {
+        id: effectiveId,
+        tanggal: formatSheetDate_(tanggalVal),
+        shift: String(obj.shift || 'Pagi'),
+        kategori: kategoriVal,
+        detail: detailToSave,
+        createdAt: effectiveCreatedAt,
+        isExample: false
+      };
+      var candidateKey = plnSortKeyGas_(candidatePln);
+      var prevPln = null;
+      var prevPlnKey = '';
+      for (var pp = 1; pp < data.length; pp++) {
+        if (pp === matchedIdx || !data[pp][0]) continue;
+        if (String(data[pp][6] || '') !== 'PLN_METER') continue;
+        if (String(data[pp][13] || '').toLowerCase() === 'true') continue;
+        var prevCandidate = dailyChecklistRowToObj_(data[pp]);
+        var prevCandidateKey = plnSortKeyGas_(prevCandidate);
+        if (prevCandidateKey < candidateKey && prevCandidateKey > prevPlnKey) {
+          prevPln = prevCandidate;
+          prevPlnKey = prevCandidateKey;
+        }
+      }
+      var guardIssues = plnGuardIssuesGas_(candidatePln, prevPln);
+      if (guardIssues.length > 0 && !detailToSave.pln_guard_confirmed) {
+        throw new Error(plnGuardMessageGas_(candidatePln, prevPln, guardIssues));
+      }
+    }
+
     var prevWasAbnormal = matchedIdx > -1 && String(data[matchedIdx][7] || 'Normal').trim().toLowerCase() !== 'normal';
     if (matchedIdx > -1) {
       sheet.getRange(matchedIdx + 1, 1, 1, rowValues.length).setValues([rowValues]);
     } else {
       sheet.appendRow(rowValues);
+    }
+
+    // Hitung ulang turunan rantai PLN dari sheet lengkap: entri ini memakai
+    // referensi yang sama dengan pratinjau, dan entri berikutnya ikut
+    // terhitung ulang sesudah edit tanpa mengubah input/jam/PIC/foto-nya.
+    var savedStatusKondisi = String(obj.statusKondisi || 'Normal');
+    if (kategoriVal === 'PLN_METER' || (prevChecklistObj && prevChecklistObj.kategori === 'PLN_METER')) {
+      var chainValues = sheet.getDataRange().getValues();
+      var changedRows = recomputePlnChainRowsGas_(chainValues);
+      changedRows.forEach(function (rowIdx) {
+        sheet.getRange(rowIdx + 1, 8).setValue(chainValues[rowIdx][7]);
+        sheet.getRange(rowIdx + 1, 13).setValue(chainValues[rowIdx][12]);
+      });
+      for (var cv = 1; cv < chainValues.length; cv++) {
+        if (String(chainValues[cv][0]) === effectiveId) {
+          savedStatusKondisi = String(chainValues[cv][7] || savedStatusKondisi);
+          break;
+        }
+      }
     }
 
     // Mirror DEBIT_LIMBAH into clean Debit_Air_Limbah sheet
@@ -6865,10 +7152,12 @@ function saveDailyChecklistRecord(obj, actorRole) {
     }
 
     SpreadsheetApp.flush();
-    if (!obj.isExample && !prevWasAbnormal && String(obj.statusKondisi || 'Normal').trim().toLowerCase() !== 'normal') {
-      try { notifyTelegramAbnormalChecklist_(obj); } catch (tgChkErr) {}
+    if (!obj.isExample && !prevWasAbnormal && savedStatusKondisi.trim().toLowerCase() !== 'normal') {
+      try {
+        notifyTelegramAbnormalChecklist_(Object.assign({}, obj, { statusKondisi: savedStatusKondisi }));
+      } catch (tgChkErr) {}
     }
-    return { ok: true, saved: true };
+    return { ok: true, saved: true, statusKondisi: savedStatusKondisi };
   } finally {
     lock.releaseLock();
   }
@@ -6900,6 +7189,13 @@ function deleteDailyChecklistRecord(id, actorRole) {
       } catch (debitErr) {}
     }
     if (deletedChecklistObj && deletedKategori === 'PLN_METER') {
+      try {
+        var chainValues = sheet.getDataRange().getValues();
+        recomputePlnChainRowsGas_(chainValues).forEach(function (rowIdx) {
+          sheet.getRange(rowIdx + 1, 8).setValue(chainValues[rowIdx][7]);
+          sheet.getRange(rowIdx + 1, 13).setValue(chainValues[rowIdx][12]);
+        });
+      } catch (chainErr) {}
       try {
         reconcileKwhAutoForDate_(ss, deletedChecklistObj.tanggal);
       } catch (kwhSyncErr) {}
