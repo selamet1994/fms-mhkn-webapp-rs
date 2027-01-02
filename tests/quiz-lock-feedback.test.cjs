@@ -147,8 +147,12 @@ check('pemetaan tim profil hati-hati', () => {
   assert.strictEqual(gasCtx.quizTeamForProfile_('', 'Teknisi Lapangan'), 'FMS');
   assert.strictEqual(gasCtx.quizTeamForProfile_('', 'Teknisi Umum'), 'FMS');
   assert.strictEqual(gasCtx.quizTeamForProfile_('BIOMEDIS', 'Teknisi Lapangan'), 'BIOMEDIS');
-  assert.strictEqual(gasCtx.quizTeamForProfile_('', ''), null);
-  assert.strictEqual(gasCtx.quizTeamForProfile_('FMS BIOMEDIS', ''), null);
+  // Bentuk profil live Ery Putra Ramadhan: tim kosong, Teknisi Lapangan, Aktif.
+  assert.strictEqual(gasCtx.quizTeamForProfile_('', 'Teknisi Lapangan'), 'FMS');
+  // Sesi lama/profil belum jelas tidak ditolak: teknisi umum masuk FMS.
+  assert.strictEqual(gasCtx.quizTeamForProfile_('', ''), 'FMS');
+  assert.strictEqual(gasCtx.quizTeamForProfile_('FMS BIOMEDIS', ''), 'FMS');
+  assert.strictEqual(gasCtx.quizTeamForProfile_('', 'Teknisi Biomedis'), 'BIOMEDIS');
 });
 
 // 5. Anti-duplikat.
@@ -264,7 +268,10 @@ check('pool frontend hanya APPROVED aktif (draft/nonaktif keluar)', () => {
   assert.strictEqual(appCtx._fmsQuizTeamForProfile('SHIFT', 'Teknisi Lapangan'), 'FMS');
   assert.strictEqual(appCtx._fmsQuizTeamForProfile('', 'Teknisi Lapangan'), 'FMS');
   assert.strictEqual(appCtx._fmsQuizTeamForProfile('BIOMEDIS', 'Teknisi Lapangan'), 'BIOMEDIS');
-  assert.strictEqual(appCtx._fmsQuizTeamForProfile('', ''), null);
+  assert.strictEqual(appCtx._fmsQuizTeamForProfile('', ''), 'FMS');
+  assert.strictEqual(appCtx._fmsQuizTeamForProfile('', 'Teknisi Biomedis'), 'BIOMEDIS');
+  // Pesan belum terverifikasi tidak dobel: banner halaman saja, tanpa toast submit.
+  assert.ok(!app.includes('belum jelas). Hubungi admin untuk melengkapi profil sebelum mengirim kuis'), 'toast submit duplikat harus hilang');
 });
 
 check('builtin-quiz.json publik tanpa kunci', () => {

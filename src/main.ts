@@ -26,10 +26,28 @@ let bmkgInFlight: Promise<BmkgWeather | null> | null = null;
 
 function registerServiceWorker(): void {
   if (!('serviceWorker' in navigator)) return;
+  // HP teknisi bisa lama memegang bundle lama (mis. pemetaan teknisi umum
+  // belum ada). Paksa cek update tiap buka dan muat ulang sekali saat
+  // service worker baru mengambil alih, agar perbaikan benar-benar sampai.
+  let reloadingForUpdate = false;
+  navigator.serviceWorker.addEventListener('controllerchange', () => {
+    if (reloadingForUpdate) return;
+    try {
+      if (sessionStorage.getItem('fms_sw_reloaded_for_update') === '1') return;
+      sessionStorage.setItem('fms_sw_reloaded_for_update', '1');
+    } catch {
+      // sessionStorage tidak tersedia: tetap reload sekali di sesi ini.
+    }
+    reloadingForUpdate = true;
+    window.location.reload();
+  });
   window.addEventListener('load', () => {
-    navigator.serviceWorker.register('./sw.js').catch(() => {
-      // Non-blocking if SW unavailable (e.g. insecure origin)
-    });
+    navigator.serviceWorker
+      .register('./sw.js')
+      .then((registration) => registration.update())
+      .catch(() => {
+        // Non-blocking if SW unavailable (e.g. insecure origin)
+      });
   });
 }
 

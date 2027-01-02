@@ -1,10 +1,10 @@
 /**
  * FMS Mayapada Hospital Kuningan (FMS MHKN) Backend Script — Hybrid REST API Edition
- * Versi Terbaru: Rev.34 (Kuis Mingguan: feedback riwayat server, teknisi umum pool FMS, pengingat approve System Ops, lock aman nonaktif)
+ * Versi Terbaru: Rev.35 (Kuis Mingguan: huruf pembahasan mengikuti label opsi tampil peserta, lock aman nonaktif)
  * Catatan: 100% kompatibel dengan 5 file Spreadsheet & folder Google Drive yang sudah ada (tanpa migrasi data).
  */
 const APP_TIMEZONE_ = 'Asia/Jakarta';
-const BACKEND_API_VERSION_ = 'Rev.34';
+const BACKEND_API_VERSION_ = 'Rev.35';
 // Set ke true jika dokumen sensitif (SPO, As-Built Drawing, Berita Acara Vendor) ingin dibatasi privat (tidak ANYONE_WITH_LINK).
 const SENSITIVE_DOC_PRIVATE_MODE = false;
 const BACKUP_DRIVE_ROOT_NAME = 'Backup_FMS_MHKN';
@@ -11699,21 +11699,27 @@ function quizNormalizeStatusInput_(raw, fallback) {
 
 // Pemetaan profil akun -> tim kuis. Keputusan Selamet Efendi 2027-01-02:
 // teknisi umum aktif tetap masuk pool FMS umum, tidak perlu tim khusus.
-// Profil eksplisit Biomedis tetap pool Biomedis; konflik eksplisit
-// FMS+Biomedis tetap null agar tidak bisa memilih tim sembarangan.
+// Field tim eksplisit menang atas jabatan. Profil kosong/belum jelas dan
+// sesi lama yang belum membawa tim/jabatan tetap FMS umum, tidak ditolak;
+// hanya profil Biomedis eksplisit yang masuk pool Biomedis.
 function quizTeamForProfile_(tim, jabatan) {
-  var text = (' ' + String(tim || '') + ' ' + String(jabatan || '') + ' ')
-    .toUpperCase()
-    .replace(/[^A-Z0-9]+/g, ' ');
-  var isBio = / (BIOMEDIS|ELEKTROMEDIS|BIOMEDICAL|ALKES) /.test(text) ||
-    text.indexOf(' ALAT KESEHATAN ') !== -1;
-  var isFms = / (FMS|FMSGA|HVAC|MEP|SIPIL|PLUMBING|UTILITAS|GEDUNG|FASILITAS|ELECTRIKAL|ELEKTRIKAL|ELECTRICAL|LISTRIK|MEKANIKAL|MECHANICAL) /.test(text) ||
-    text.indexOf(' FACILITY ') !== -1;
-  var isGeneralTechnician = / (TEKNISI|TECHNICIAN|LAPANGAN|UMUM|SHIFT|STAFF|STAF) /.test(text);
-  if (isBio && !isFms) return 'BIOMEDIS';
-  if (isFms && !isBio) return 'FMS';
-  if (isGeneralTechnician && !isBio && !isFms) return 'FMS';
-  return null;
+  var norm = function (value) {
+    return (' ' + String(value || '') + ' ').toUpperCase().replace(/[^A-Z0-9]+/g, ' ');
+  };
+  var isBio = function (text) {
+    return / (BIOMEDIS|ELEKTROMEDIS|BIOMEDICAL|ALKES) /.test(text) ||
+      text.indexOf(' ALAT KESEHATAN ') !== -1;
+  };
+  var isFms = function (text) {
+    return / (FMS|FMSGA|HVAC|MEP|SIPIL|PLUMBING|UTILITAS|GEDUNG|FASILITAS|ELECTRIKAL|ELEKTRIKAL|ELECTRICAL|LISTRIK|MEKANIKAL|MECHANICAL) /.test(text) ||
+      text.indexOf(' FACILITY ') !== -1;
+  };
+  var timText = norm(tim);
+  if (isBio(timText) && !isFms(timText)) return 'BIOMEDIS';
+  if (isFms(timText)) return 'FMS';
+  var jabatanText = norm(jabatan);
+  if (isBio(jabatanText) && !isFms(jabatanText)) return 'BIOMEDIS';
+  return 'FMS';
 }
 
 // --- Anti-duplikat soal -----------------------------------------------------
@@ -12534,6 +12540,25 @@ function quizAnswerKeyMap_(ss) {
   return map;
 }
 
+// Teks pembahasan bank soal ditulis memakai huruf urutan ASAL
+// ("Jawaban benar D. Pilihan A salah karena ..."), sedangkan opsi peserta
+// diacak per akun/periode. Petakan ulang huruf rujukan itu ke label yang
+// benar-benar tampil di layar peserta (order[display] = indeks asal),
+// agar huruf pembahasan tidak bertabrakan dengan label opsi.
+function quizExplanationForDisplay_(explanation, order) {
+  var text = String(explanation || '');
+  if (!text || !Array.isArray(order) || order.length === 0) return text;
+  return text.replace(
+    /\b(Jawaban benar(?: adalah)?|jawaban benar(?: adalah)?|Pilihan|pilihan|Opsi|opsi)\s+([A-D])\b/g,
+    function (match, prefix, letter) {
+      var originalIndex = letter.charCodeAt(0) - 65;
+      var displayIndex = order.indexOf(originalIndex);
+      if (displayIndex < 0) return match;
+      return prefix + ' ' + String.fromCharCode(65 + displayIndex);
+    }
+  );
+}
+
 // Feedback resmi untuk submission yang SUDAH tersimpan (riwayat): dihitung
 // ulang dari answers + urutan opsi acak yang sama seperti saat submit,
 // sehingga pembahasan bisa dimuat ulang kapan pun tanpa submit baru.
@@ -12560,7 +12585,7 @@ function quizFeedbackForSubmission_(ss, item) {
       correctDisplayIndex: correctDisplayIndex,
       correctOriginalIndex: key.correctIndex,
       isCorrect: ansVal === correctDisplayIndex,
-      explanation: String(key.explanation || '')
+      explanation: quizExplanationForDisplay_(key.explanation, order)
     });
   });
   return feedback;
@@ -12712,7 +12737,7 @@ function saveWeeklyQuizSubmission(sub, actorRole) {
           correctDisplayIndex: correctDisplayIndex,
           correctOriginalIndex: key.correctIndex,
           isCorrect: isCorrectAnswer,
-          explanation: String(key.explanation || '')
+          explanation: quizExplanationForDisplay_(key.explanation, order)
         });
       }
       if (knownCount === 0) {

@@ -1,4 +1,4 @@
-// Test feedback riwayat + pool pengingat admin (Rev.34, 2027-01-02).
+// Test feedback riwayat + pool pengingat admin + huruf pembahasan (Rev.35, 2027-01-02).
 // Jalankan: node tests/quiz-feedback-history.test.cjs
 const assert = require('assert');
 const fs = require('fs');
@@ -10,6 +10,7 @@ const gas = fs.readFileSync(path.join(repo, 'backend/Code.gs'), 'utf8');
 const app = fs.readFileSync(path.join(repo, 'public/legacy/app.js'), 'utf8');
 const panel = fs.readFileSync(path.join(repo, 'src/modules/SystemOpsPanel.tsx'), 'utf8');
 const sw = fs.readFileSync(path.join(repo, 'public/sw.js'), 'utf8');
+const mainTs = fs.readFileSync(path.join(repo, 'src/main.ts'), 'utf8');
 
 function extractFn(src, name) {
   const start = src.indexOf(`function ${name}(`);
@@ -30,12 +31,12 @@ const builtinTuples = Array.from({ length: 80 }, (_, i) => [
   `Soal bawaan nomor ${i} tentang operasional gedung rumah sakit?`,
   'Pilihan satu', 'Pilihan dua', 'Pilihan tiga', 'Pilihan empat',
   i % 4,
-  `Pembahasan bawaan ${i} yang detail.`,
+  `Jawaban benar ${'ABCD'[i % 4]}. Pembahasan bawaan ${i} yang detail. Pilihan A salah karena alasan satu. Pilihan B salah karena alasan dua. Pilihan C salah karena alasan tiga. Pilihan D salah karena alasan empat.`,
 ]);
 // Custom seperti live sesudah peta SPO: APPROVED FMS 8 + Biomedis 3,
 // DRAFT FMS 7 + Biomedis 12.
 let customRows = [];
-for (let i = 0; i < 8; i++) customRows.push({ id: `cust-fms-ok-${i}`, weekNumber: (i % 4) + 1, team: 'FMS', question: `Custom FMS ok ${i}?`, options: ['a', 'b', 'c', 'd'], correctIndex: 1, explanation: `Pembahasan custom FMS ${i}.`, status: 'APPROVED', active: true, createdAt: 1000 + i });
+for (let i = 0; i < 8; i++) customRows.push({ id: `cust-fms-ok-${i}`, weekNumber: (i % 4) + 1, team: 'FMS', question: `Custom FMS ok ${i}?`, options: ['a', 'b', 'c', 'd'], correctIndex: 1, explanation: `Jawaban benar B. Pembahasan custom FMS ${i}. Pilihan A salah karena alasan satu. Pilihan C salah karena alasan tiga. Pilihan D salah karena alasan empat.`, status: 'APPROVED', active: true, createdAt: 1000 + i });
 for (let i = 0; i < 3; i++) customRows.push({ id: `cust-bio-ok-${i}`, weekNumber: (i % 4) + 1, team: 'BIOMEDIS', question: `Custom Bio ok ${i}?`, options: ['a', 'b', 'c', 'd'], correctIndex: 2, explanation: `Pembahasan custom Bio ${i}.`, status: 'APPROVED', active: true, createdAt: 2000 + i });
 for (let i = 0; i < 7; i++) customRows.push({ id: `cust-fms-draft-${i}`, weekNumber: (i % 4) + 1, team: 'FMS', question: `Draft FMS ${i}?`, options: ['a', 'b', 'c', 'd'], correctIndex: 0, explanation: 'draft', status: 'DRAFT', active: true, createdAt: 3000 + i });
 for (let i = 0; i < 12; i++) customRows.push({ id: `cust-bio-draft-${i}`, weekNumber: (i % 4) + 1, team: 'BIOMEDIS', question: `Draft Bio ${i}?`, options: ['a', 'b', 'c', 'd'], correctIndex: 0, explanation: 'draft', status: 'DRAFT', active: true, createdAt: 4000 + i });
@@ -55,7 +56,7 @@ vm.createContext(ctx);
 const fns = [
   'quizBuiltinId_', 'quizBuiltinDisabled_', 'quizQuestionStatus_', 'quizQuestionActive_',
   'quizHashSeed_', 'quizSeededRandom_', 'quizShuffledIndices_', 'quizAnswerKeyMap_',
-  'quizFeedbackForSubmission_', 'filterQuizSubmissionsForSession_',
+  'quizExplanationForDisplay_', 'quizFeedbackForSubmission_', 'filterQuizSubmissionsForSession_',
   'quizRotationCatalog_', 'quizAdminReminderSummary_',
 ];
 vm.runInContext(fns.map((n) => extractFn(gas, n)).join('\n'), ctx);
@@ -89,6 +90,13 @@ check('feedback riwayat dihitung ulang dari answers tersimpan', () => {
   assert.strictEqual(first.isCorrect, true);
   assert.strictEqual(first.correctDisplayIndex, correctDisplay);
   assert.ok(first.explanation.includes('Pembahasan bawaan 1'));
+  // Huruf pembahasan mengikuti label tampil peserta, bukan urutan asal:
+  // kunci asal B (indeks 1) tampil di posisi correctDisplay.
+  const displayLetter = (original) => 'ABCD'[order.indexOf(original)];
+  assert.ok(first.explanation.startsWith(`Jawaban benar ${displayLetter(1)}.`), first.explanation);
+  for (const original of [0, 1, 2, 3]) {
+    assert.ok(first.explanation.includes(`Pilihan ${displayLetter(original)} salah karena`), first.explanation);
+  }
   const second = fb.find((f) => f.id === 'cust-fms-ok-0');
   assert.ok(second.explanation.includes('Pembahasan custom FMS 0'));
 });
@@ -162,10 +170,34 @@ check('System Ops menampilkan pengingat atau error-nya, bukan diam', () => {
   assert.ok(panel.includes('minRemainingUnseen'));
 });
 
-check('backend Rev.34, RPC feedback terdaftar, cache v91', () => {
-  assert.ok(gas.includes("const BACKEND_API_VERSION_ = 'Rev.34';"));
+check('huruf pembahasan dipetakan ke label tampil untuk semua urutan acak', () => {
+  const src = 'Jawaban benar D. Isi benar. Pilihan A salah karena satu. Pilihan B salah karena dua. Pilihan C salah karena tiga.';
+  // Contoh live 15.32 WIB: isi benar asal D tampil sebagai opsi C.
+  assert.strictEqual(
+    ctx.quizExplanationForDisplay_(src, [0, 1, 3, 2]),
+    'Jawaban benar C. Isi benar. Pilihan A salah karena satu. Pilihan B salah karena dua. Pilihan D salah karena tiga.'
+  );
+  // Semua permutasi: huruf hasil selalu menunjuk isi yang sama.
+  const perms = [];
+  const permute = (a, l = 0) => { if (l === a.length) return perms.push([...a]); for (let i = l; i < a.length; i++) { [a[l], a[i]] = [a[i], a[l]]; permute(a, l + 1); [a[l], a[i]] = [a[i], a[l]]; } };
+  permute([0, 1, 2, 3]);
+  for (const order of perms) {
+    const out = ctx.quizExplanationForDisplay_(src, order);
+    assert.ok(out.startsWith(`Jawaban benar ${'ABCD'[order.indexOf(3)]}.`), `${order} -> ${out}`);
+    for (const original of [0, 1, 2]) {
+      assert.ok(out.includes(`Pilihan ${'ABCD'[order.indexOf(original)]} salah karena`), `${order} -> ${out}`);
+    }
+  }
+  // Feedback submit dan riwayat sama-sama memakai pemetaan ini.
+  assert.strictEqual((gas.match(/quizExplanationForDisplay_\(key\.explanation, order\)/g) || []).length, 2);
+});
+
+check('backend Rev.35, RPC feedback terdaftar, cache v92', () => {
+  assert.ok(gas.includes("const BACKEND_API_VERSION_ = 'Rev.35';"));
   assert.ok(gas.includes('getWeeklyQuizFeedback: getWeeklyQuizFeedback'));
-  assert.ok(sw.includes('v91-kuis-feedback-normalizer'));
+  assert.ok(sw.includes('v92-kuis-huruf-pembahasan'));
+  assert.ok(mainTs.includes('registration.update()'), 'cek update SW tiap buka');
+  assert.ok(mainTs.includes('controllerchange'), 'reload sekali saat SW baru aktif');
 });
 
 console.log(`\n${passed} test feedback riwayat lulus.`);
