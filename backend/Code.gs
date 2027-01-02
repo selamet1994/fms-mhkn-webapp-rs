@@ -1,10 +1,10 @@
 /**
  * FMS Mayapada Hospital Kuningan (FMS MHKN) Backend Script — Hybrid REST API Edition
- * Versi Terbaru: Rev.32 (Hardened RPC/Trigger Auth + Live User Revocation + Gemini 2.5 OCR + Drive Upload Outside Lock)
+ * Versi Terbaru: Rev.33 (Kuis Mingguan: feedback server, lock aman nonaktif, rotasi anti-ulang, pengingat admin, peta SPO)
  * Catatan: 100% kompatibel dengan 5 file Spreadsheet & folder Google Drive yang sudah ada (tanpa migrasi data).
  */
 const APP_TIMEZONE_ = 'Asia/Jakarta';
-const BACKEND_API_VERSION_ = 'Rev.32';
+const BACKEND_API_VERSION_ = 'Rev.33';
 // Set ke true jika dokumen sensitif (SPO, As-Built Drawing, Berita Acara Vendor) ingin dibatasi privat (tidak ANYONE_WITH_LINK).
 const SENSITIVE_DOC_PRIVATE_MODE = false;
 const BACKUP_DRIVE_ROOT_NAME = 'Backup_FMS_MHKN';
@@ -1322,24 +1322,31 @@ function filterQuizSubmissionsForSession_(list, verifiedSession) {
 function sanitizeQuizQuestionsForSession_(list, verifiedSession) {
   if (!Array.isArray(list)) return [];
   if (verifiedSession && verifiedSession.role === 'ADMIN') return list;
-  // Non-admin (termasuk TAMU) tidak menerima kunci jawaban/pembahasan soal kustom.
-  // Skor tetap dihitung ulang di server saat submit (saveWeeklyQuizSubmission).
-  return list.map(function (q) {
-    var copy = {};
-    for (var k in q) {
-      if (Object.prototype.hasOwnProperty.call(q, k)) copy[k] = q[k];
-    }
-    delete copy.correctIndex;
-    copy.explanation = '';
-    return copy;
-  });
+  // [Kuis 2027-01-02] Non-admin (termasuk TAMU) hanya menerima soal custom
+  // APPROVED + aktif, tanpa kunci jawaban/pembahasan. DRAFT/REJECTED/nonaktif
+  // tidak dikirim sama sekali. Kunci+pembahasan hanya lewat feedback setelah
+  // submit (saveWeeklyQuizSubmission).
+  return list
+    .filter(function (q) {
+      return quizQuestionStatus_(q) === 'APPROVED' && quizQuestionActive_(q);
+    })
+    .map(function (q) {
+      var copy = {};
+      for (var k in q) {
+        if (Object.prototype.hasOwnProperty.call(q, k)) copy[k] = q[k];
+      }
+      delete copy.correctIndex;
+      copy.explanation = '';
+      return copy;
+    });
 }
 
 function publicBuiltinQuizTuples_() {
-  // Tuple bawaan tanpa indeks kunci (posisi 5) dan tanpa pembahasan (posisi 6),
-  // untuk bootstrap tanpa sesi admin.
-  return BUILTIN_WEEKLY_QUESTION_TUPLES_.map(function (t) {
-    return [t[0], t[1], t[2], t[3], t[4], null, ''];
+  // [Kuis 2027-01-02] Tuple bawaan tanpa indeks kunci (posisi 5) dan tanpa
+  // pembahasan (posisi 6) untuk semua sesi non-admin/bootstrap tanpa sesi.
+  // Posisi 7 = flag aktif (false bila ID masuk daftar bekukan soal merah).
+  return BUILTIN_WEEKLY_QUESTION_TUPLES_.map(function (t, idx) {
+    return [t[0], t[1], t[2], t[3], t[4], null, '', !quizBuiltinDisabled_(idx)];
   });
 }
 
@@ -1392,9 +1399,13 @@ function doGet(e) {
     // membuat/mengubah sheet. Setup berjalan lewat login/fungsi terotorisasi.
     var output = createHtmlOutputSafe_();
     var ppmQrParam = (e && e.parameter && e.parameter.ppm_qr) ? String(e.parameter.ppm_qr).trim() : '';
+    // [Kuis 2027-01-02] doGet tanpa sesi: JANGAN suntikkan tuple penuh
+    // (kunci+pembahasan bocor sebelum login). Pakai tuple publik tersanitasi.
     var injectParts = [
       'window.__FMS_BUILTIN_QUIZ__=' +
-        JSON.stringify(BUILTIN_WEEKLY_QUESTION_TUPLES_).replace(/</g, '\\u003c').replace(/>/g, '\\u003e') +
+        JSON.stringify(publicBuiltinQuizTuples_()).replace(/</g, '\\u003c').replace(/>/g, '\\u003e') +
+        ';window.__FMS_QUIZ_DISABLED_IDS__=' +
+        JSON.stringify(QUIZ_DISABLED_QUESTION_IDS_ || []).replace(/</g, '\\u003c').replace(/>/g, '\\u003e') +
         ';'
     ];
     if (ppmQrParam) {
@@ -2765,13 +2776,19 @@ function getCoreData(sessionToken) {
     defaultRange.endDate
   );
   core.lazyMode = true;
-  return core;
+  var lockStatusCore = quizLockStatusForSession_(verifiedSession, ss);
+  core.quizLock = lockStatusCore;
+  return quizLockFilterCore_(core, lockStatusCore);
 }
 
 function getModuleData(moduleGroup, sessionToken) {
   const group = String(moduleGroup || '').trim().toLowerCase();
   const ss = getSpreadsheet_();
   const verifiedSession = resolveReadSession_(sessionToken);
+  var lockStatusModule = quizLockStatusForSession_(verifiedSession, ss);
+  if (lockStatusModule.locked && group !== 'sdm') {
+    throw new Error('KUIS_LOCKED: Selesaikan Kuis Mingguan minggu ini dulu untuk membuka menu lain. Menu Laporan dan Tiket Portal tetap bisa dipakai untuk keadaan darurat.');
+  }
   if (group === 'utilitas') {
     return {
       ok: true,
@@ -2821,7 +2838,8 @@ function getModuleData(moduleGroup, sessionToken) {
       weeklyQuizQuestions: sanitizeQuizQuestionsForSession_(
         readWeeklyQuizQuestionsFromSheet_(ss),
         verifiedSession
-      )
+      ),
+      quizLock: lockStatusModule
     };
   }
   throw new Error('Grup modul tidak dikenal: ' + group);
@@ -2834,6 +2852,51 @@ function getAllData(sessionToken) {
   const isVerifiedAdmin = Boolean(verifiedSession && verifiedSession.role === 'ADMIN');
   const defaultRange = getDefaultRecentDateRange_(DEFAULT_HISTORY_WINDOW_DAYS_);
   const core = readCoreOperationalData_(ss, isVerifiedAdmin, defaultRange, Boolean(verifiedSession));
+  var lockStatusAll = quizLockStatusForSession_(verifiedSession, ss);
+  if (lockStatusAll.locked) {
+    var filteredCore = quizLockFilterCore_(core, lockStatusAll);
+    return {
+      reports: filteredCore.reports,
+      users: filteredCore.users,
+      teams: filteredCore.teams,
+      members: filteredCore.members,
+      inventory: [],
+      stockLogs: [],
+      rosterByMonth: {},
+      rosterOrderByMonth: {},
+      utilities: [],
+      pdamLogs: [],
+      kwhLogs: [],
+      solarLogs: [],
+      ppmHvacByYear: {},
+      ppmMepByYear: {},
+      ppmPanelByYear: {},
+      ppmSipilByYear: {},
+      utilityTestLogs: [],
+      equipmentHistory: [],
+      panelKwhLogs: [],
+      dailyChecklistRecords: [],
+      spoDocuments: [],
+      biomedisData: { assets: [], calibrations: [], ppmRecords: [], mutations: [], repairs: [], functionTests: [] },
+      trainingRecords: [],
+      technicalMeetings: [],
+      asBuiltDrawings: [],
+      vendorBas: [],
+      fmsAssets: [],
+      portalTickets: filteredCore.portalTickets,
+      weeklyQuizSubmissions: filterQuizSubmissionsForSession_(
+        readWeeklyQuizSubmissionsFromSheet_(ss),
+        verifiedSession
+      ),
+      weeklyQuizQuestions: sanitizeQuizQuestionsForSession_(
+        readWeeklyQuizQuestionsFromSheet_(ss),
+        verifiedSession
+      ),
+      auditLogs: [],
+      historyWindow: core.historyWindow,
+      quizLock: lockStatusAll
+    };
+  }
 
   return {
     reports: core.reports,
@@ -7907,7 +7970,9 @@ function getRpcAllowlist_() {
         ppmOfficialStart: PPM_OFFICIAL_START_,
     guestLoginEnabled: guestLoginEnabled_(),
         passwordStatus: __currentRpcSession_ ? (__currentRpcSession_.passwordStatus || null) : null,
-        builtinQuiz: isAdminSession ? BUILTIN_WEEKLY_QUESTION_TUPLES_ : publicBuiltinQuizTuples_()
+        builtinQuiz: isAdminSession ? BUILTIN_WEEKLY_QUESTION_TUPLES_ : publicBuiltinQuizTuples_(),
+        quizDisabledQuestionIds: QUIZ_DISABLED_QUESTION_IDS_ || [],
+        quizLock: quizLockStatusForSession_(__currentRpcSession_)
       };
     },
     authenticateUser: authenticateUser,
@@ -7990,6 +8055,11 @@ function getRpcAllowlist_() {
     saveTrainingFmsRecord: saveTrainingFmsRecord,
     deleteTrainingFmsRecord: deleteTrainingFmsRecord,
     saveWeeklyQuizSubmission: saveWeeklyQuizSubmission,
+    getQuizLockStatus: getQuizLockStatus,
+    getQuizRotationPlan: getQuizRotationPlan,
+    getQuizAdminReminder: getQuizAdminReminder,
+    getQuizLockConfig: getQuizLockConfig,
+    saveQuizLockConfig: saveQuizLockConfig,
     saveWeeklyQuizQuestion: saveWeeklyQuizQuestion,
     saveWeeklyQuizQuestionsBatch: saveWeeklyQuizQuestionsBatch,
     deleteWeeklyQuizQuestion: deleteWeeklyQuizQuestion,
@@ -8180,6 +8250,22 @@ function handleRpcPost_(payload) {
       error: 'Anda wajib mengganti password terlebih dahulu sebelum mengakses data FMS.'
     });
   }
+  // [Kuis 2027-01-02] Gate lock server-side: RPC non-darurat ditolak bila
+  // teknisi belum menyelesaikan kuis minggu berjalan (setelah tenggang).
+  if (verified && verified.role === 'USER' && !quizLockRpcAllowed_(fnName, args)) {
+    var lockGateStatus = quizLockStatusForSession_(verified);
+    if (lockGateStatus.locked) {
+      __currentRpcSession_ = null;
+      __currentQuizLockStatus_ = null;
+      __isHttpCall_ = false;
+      return jsonResponse_({
+        ok: false,
+        quizLock: true,
+        quizLockStatus: lockGateStatus,
+        error: 'KUIS_LOCKED: Selesaikan Kuis Mingguan minggu ini dulu untuk membuka menu lain. Menu Laporan dan Tiket Portal tetap bisa dipakai untuk keadaan darurat.'
+      });
+    }
+  }
   try {
     // Otomatis teruskan sessionToken ke endpoint baca jika argumen token belum dikirim
     if (fnName === 'getCoreData' || fnName === 'getAllData') {
@@ -8196,9 +8282,10 @@ function handleRpcPost_(payload) {
   } catch (err) {
     var msg = err && err.message ? err.message : String(err);
     var isAuthErr = msg.indexOf('Sesi login tidak valid') !== -1 || msg.indexOf('Akses Ditolak') !== -1;
-    return jsonResponse_({ ok: false, authError: isAuthErr, error: msg });
+    return jsonResponse_({ ok: false, authError: isAuthErr, quizLock: msg.indexOf('KUIS_LOCKED') !== -1, error: msg });
   } finally {
     __currentRpcSession_ = null;
+    __currentQuizLockStatus_ = null;
     __isHttpCall_ = false;
   }
 }
@@ -8250,6 +8337,17 @@ function doPost(e) {
     var userRole = verifiedSession.role;
     var userName = verifiedSession.username;
     var isAdmin = userRole === 'ADMIN';
+    if (userRole === 'USER' && ['syncTiketDariGmail', 'importPortalTickets', 'updatePortalTicket'].indexOf(action) === -1) {
+      var lockLegacyStatus = quizLockStatusForSession_(verifiedSession);
+      if (lockLegacyStatus.locked) {
+        return jsonResponse_({
+          ok: false,
+          quizLock: true,
+          quizLockStatus: lockLegacyStatus,
+          error: 'KUIS_LOCKED: Selesaikan Kuis Mingguan minggu ini dulu untuk membuka menu lain. Menu Laporan dan Tiket Portal tetap bisa dipakai untuk keadaan darurat.'
+        });
+      }
+    }
 
     var adminOnlyActions = {
       edit: true,
@@ -9318,6 +9416,7 @@ function authenticateUser(username, plainPassword) {
         ok: true,
         sessionToken: signedToken,
         passwordStatus: pwStatus,
+        quizLock: quizLockStatusForSession_({ username: rowUser, role: String(uRole || '').toUpperCase() }),
         bmsEnabled: BMS_ENABLED_,
         ppmOfficialStart: PPM_OFFICIAL_START_,
         user: {
@@ -11532,93 +11631,210 @@ function deleteTrainingFmsRecord(id, actorRole) {
 var WEEKLY_QUIZ_SUBMISSIONS_SHEET_NAME = 'Kuis_Mingguan';
 var WEEKLY_QUIZ_QUESTIONS_SHEET_NAME = 'Bank_Soal_Kuis';
 
+// [Kuis 2027-01-02] Bekukan soal merah: isi daftar ID soal bawaan yang
+// dinonaktifkan dari pool peserta (mis. 'fms-w1-q3'). Kosong = semua aktif.
+// Riwayat/skor lama tidak dihapus; soal nonaktif tetap bisa dinilai server
+// bila jawaban peserta yang sudah terlanjur mengerjakan dikirim ulang.
+// Cermin daftar yang sama ada di frontend legacy (_fmsQuizDisabledIds).
+var QUIZ_DISABLED_QUESTION_IDS_ = ["fms-w1-q1", "fms-w1-q2", "fms-w2-q3", "fms-w3-q1", "fms-w4-q5", "bio-w3-q1", "fms-w1-q6", "fms-w3-q9", "fms-w3-q10", "fms-w4-q7", "fms-w4-q9"];
+
+function quizBuiltinId_(idx) {
+  var c = idx % 40;
+  var team = c < 20 ? 'FMS' : 'BIOMEDIS';
+  var week = Math.floor((c % 20) / 5) + 1;
+  var qnum = (idx < 40 ? 0 : 5) + (idx % 5) + 1;
+  return (team === 'FMS' ? 'fms' : 'bio') + '-w' + week + '-q' + qnum;
+}
+
+function quizBuiltinDisabled_(idx) {
+  return (QUIZ_DISABLED_QUESTION_IDS_ || []).indexOf(quizBuiltinId_(idx)) !== -1;
+}
+
+// Status soal custom: DRAFT | APPROVED | REJECTED.
+// Baris lama (sebelum gerbang approve) tidak punya status: soal itu sudah
+// terlanjur tayang di pool, jadi diperlakukan eksplisit sebagai APPROVED
+// warisan (statusLegacy=true) agar pool tidak tiba-tiba kosong; admin tetap
+// bisa Reject/Nonaktifkan dari Bank Soal. Soal BARU (form/import/AI) selalu
+// ditulis DRAFT oleh server kecuali admin secara eksplisit menyetujui.
+// Status tak dikenal (bukan kosong) diperlakukan DRAFT (aman, tidak tayang).
+function quizQuestionStatus_(q) {
+  var raw = String((q && q.status) || '').trim().toUpperCase();
+  if (!raw) return 'APPROVED';
+  if (raw === 'APPROVED' || raw === 'DRAFT' || raw === 'REJECTED') return raw;
+  return 'DRAFT';
+}
+
+function quizQuestionActive_(q) {
+  if (!q || q.active === undefined || q.active === null || q.active === '') return true;
+  if (q.active === false) return false;
+  var raw = String(q.active).trim().toUpperCase();
+  return !(raw === 'FALSE' || raw === '0' || raw === 'NONAKTIF' || raw === 'INACTIVE' || raw === 'OFF');
+}
+
+function quizNormalizeStatusInput_(raw, fallback) {
+  var v = String(raw || '').trim().toUpperCase();
+  if (v === 'APPROVED' || v === 'DRAFT' || v === 'REJECTED') return v;
+  return fallback;
+}
+
+// Pemetaan profil akun -> tim kuis. Hati-hati: hanya sinyal jelas yang
+// dipetakan; ambigu/kosong (mis. tim='SHIFT' saja) mengembalikan null agar
+// peserta diminta verifikasi ke admin, bukan ditebak.
+function quizTeamForProfile_(tim, jabatan) {
+  var text = (' ' + String(tim || '') + ' ' + String(jabatan || '') + ' ')
+    .toUpperCase()
+    .replace(/[^A-Z0-9]+/g, ' ');
+  var isBio = / (BIOMEDIS|ELEKTROMEDIS|BIOMEDICAL|ALKES) /.test(text) ||
+    text.indexOf(' ALAT KESEHATAN ') !== -1;
+  var isFms = / (FMS|FMSGA|HVAC|MEP|SIPIL|PLUMBING|UTILITAS|GEDUNG|FASILITAS|ELECTRIKAL|ELEKTRIKAL|ELECTRICAL|LISTRIK|MEKANIKAL|MECHANICAL) /.test(text) ||
+    text.indexOf(' FACILITY ') !== -1;
+  if (isBio && !isFms) return 'BIOMEDIS';
+  if (isFms && !isBio) return 'FMS';
+  return null;
+}
+
+// --- Anti-duplikat soal -----------------------------------------------------
+function quizNormalizeQuestionText_(text) {
+  return String(text || '')
+    .toLowerCase()
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/[^a-z0-9]+/g, ' ')
+    .trim()
+    .replace(/\s+/g, ' ');
+}
+
+function quizQuestionSimilarity_(a, b) {
+  var na = quizNormalizeQuestionText_(a);
+  var nb = quizNormalizeQuestionText_(b);
+  if (!na || !nb) return 0;
+  if (na === nb) return 1;
+  var setA = {};
+  var setB = {};
+  na.split(' ').forEach(function (w) { if (w.length > 2) setA[w] = true; });
+  nb.split(' ').forEach(function (w) { if (w.length > 2) setB[w] = true; });
+  var keysA = Object.keys(setA);
+  var keysB = Object.keys(setB);
+  if (keysA.length < 4 || keysB.length < 4) return 0;
+  var inter = 0;
+  keysA.forEach(function (w) { if (setB[w]) inter++; });
+  var union = keysA.length + keysB.length - inter;
+  var jaccard = union > 0 ? inter / union : 0;
+  var containment = inter / Math.min(keysA.length, keysB.length);
+  return Math.max(jaccard, containment >= 0.92 ? containment : 0);
+}
+
+// Cari soal mirip (kemiripan >= 0.82) di bank bawaan + custom.
+// excludeId: abaikan soal itu sendiri (update/approve soal yang sama).
+function quizFindSimilarQuestion_(ss, questionText, excludeId) {
+  var best = null;
+  for (var idx = 0; idx < BUILTIN_WEEKLY_QUESTION_TUPLES_.length; idx++) {
+    var bid = quizBuiltinId_(idx);
+    if (excludeId && bid === String(excludeId)) continue;
+    var simB = quizQuestionSimilarity_(questionText, BUILTIN_WEEKLY_QUESTION_TUPLES_[idx][0]);
+    if (simB >= 0.82 && (!best || simB > best.similarity)) {
+      best = { id: bid, source: 'bawaan', similarity: simB, question: BUILTIN_WEEKLY_QUESTION_TUPLES_[idx][0] };
+    }
+  }
+  var custom = readWeeklyQuizQuestionsFromSheet_(ss);
+  for (var i = 0; i < custom.length; i++) {
+    if (excludeId && String(custom[i].id) === String(excludeId)) continue;
+    var simC = quizQuestionSimilarity_(questionText, custom[i].question);
+    if (simC >= 0.82 && (!best || simC > best.similarity)) {
+      best = { id: String(custom[i].id), source: 'custom', similarity: simC, question: custom[i].question };
+    }
+  }
+  return best;
+}
+
 var BUILTIN_WEEKLY_QUESTION_TUPLES_ = [
-  ["Berapa rentang suhu normal untuk Chilled Water Supply (CHWS) pada sistem Chiller gedung rumah sakit?","2 – 4 °C","5 – 15 °C","20 – 25 °C","30 – 35 °C",1,"Suhu CHWS standar beroperasi di rentang 5 – 15 °C (umumnya 6–9 °C saat beban penuh) untuk menjaga efisiensi pendinginan AHU/FCU sentral."],
-  ["Apa fungsi utama dari Ruang Bertekanan Positif (+10 s/d +25 Pa) pada area Ruang Operasi (OT)?","Mencegah udara luar dan mikroorganisme masuk ke ruang operasi steril","Menghemat konsumsi listrik harian secara otomatis","Mendinginkan ruangan dua kali lebih cepat dari biasanya","Menaikkan tingkat kelembapan relatif ruangan di atas 80%",0,"Tekanan positif memastikan aliran udara bersih keluar saat pintu dibuka, mencegah kontaminasi kuman/bakteri dari koridor masuk ke ruang steril."],
-  ["Berapa standar minimal pergantian udara per jam (Air Changes per Hour / ACH) untuk Ruang Operasi rumah sakit?","Minimal 4 ACH","Minimal 8 ACH","Minimal 12 ACH","Minimal 20 ACH",3,"Standar Permenkes & ASHRAE mewajibkan Ruang Operasi memiliki minimal 20 ACH (dengan udara segar memadai) agar kualitas sterilitas udara terjaga."],
-  ["Jika Delta-T (selisih suhu CHWR dan CHWS) pada Chiller terlalu rendah (< 2 °C) saat beban ruang tinggi, apa indikasi paling umum?","Aliran air dingin (flow rate) terlalu berlebih atau coil AHU/FCU kotor sehingga transfer panas tidak optimal","Tegangan listrik PLN sedang turun drastis","Refrigerant di kompresor dalam kondisi paling efisien","Sensor suhu ruang pasti rusak semua secara bersamaan",0,"Low Delta-T syndrome umumnya disebabkan bypass valve terbuka, coil kotor/fouling, atau kelebihan aliran air sehingga penyerapan panas tidak maksimal."],
-  ["Jenis filter akhir apa yang wajib dipasang pada suplai udara Ruang Operasi dan Ruang Isolasi berstandar tinggi?","Kasa nyamuk aluminium standar","HEPA Filter (efisiensi 99,97% pada partikel 0,3 mikron)","Filter busa biasa","Pre-filter jaring plastik saja",1,"HEPA Filter menyaring hingga 99,97% partikel berukuran 0,3 mikron termasuk spora dan bakteri, wajib dipantau differential pressure-nya secara rutin."],
-  ["Apa tindakan pertama yang wajib dilakukan teknisi jika panel distribusi utama (MDP/SDP) mengalami trip mendadak?","Langsung menaikkan kembali (re-set) breaker berulang kali tanpa inspeksi","Periksa indikasi trip (overload / short circuit / earth fault) dan cek beban sebelum re-set","Biarkan saja sampai menyala sendiri","Semprotkan air dingin ke busbar panel",1,"Re-set paksa tanpa mencari penyebab trip berisiko memicu arc flash, kebakaran panel, dan kerusakan peralatan medis sensitif."],
-  ["Berapa kisaran tegangan baterai starter normal untuk sistem Genset 24 VDC dalam kondisi standby dengan charger aktif?","10 – 12 VDC","15 – 18 VDC","26 – 27,6 VDC","40 – 48 VDC",2,"Baterai 24V (dua aki 12V seri) dalam mode float charging normal berada di 26,0 – 27,6 VDC agar genset selalu siap cranking saat listrik PLN padam."],
-  ["Berapa batas waktu perpindahan daya otomatis (ATS/AMF) genset yang direkomendasikan untuk fasilitas kritis rumah sakit?","Maksimal 10 – 15 detik","Maksimal 5 menit","Maksimal 15 menit","Tidak ada batas waktu",0,"Standar keselamatan RS mengharuskan pasokan daya darurat genset masuk dalam <= 10–15 detik sementara beban life-support ditopang UPS tanpa jeda."],
-  ["Mengapa pengujian Thermography (kamera thermal infrared) rutin dilakukan pada panel LVMDP dan SDP?","Untuk mendeteksi hotspot / sambungan kabel longgar sebelum terjadi percikan atau kebakaran","Untuk mengukur kadar kelembapan ruang rawat inap","Untuk mengganti fungsi kWh meter PLN","Agar pintu panel terlihat lebih bersih",0,"Thermography menemukan kenaikan suhu abnormal pada terminal, busbar, atau breaker akibat beban tidak seimbang maupun koneksi kendur sejak dini."],
-  ["Apa fungsi utama UPS (Uninterruptible Power Supply) Online Double Conversion di area ICU, OT, dan Server RS?","Menyediakan suplai listrik cadangan tanpa jeda (0 ms) dan menstabilkan gelombang tegangan","Menggantikan genset secara permanen selama 7 hari penuh","Menaikkan tagihan listrik WBP","Menurunkan frekuensi listrik menjadi 25 Hz",0,"UPS Online Double Conversion melindungi peralatan kritis dari mati mendadak, surge, maupun fluktuasi tegangan saat transisi PLN ke Genset."],
-  ["Berapa standar tekanan kerja normal untuk jaringan Main Fire Hydrant di gedung rumah sakit?","1,0 – 2,0 Bar","3,0 – 4,0 Bar","7,0 – 9,0 Bar","16,0 – 20,0 Bar",2,"Tekanan pipa utama hydrant dijaga stabil di kisaran 7,0 – 9,0 Bar (dibantu Jockey Pump) agar siap bekerja seketika saat terjadi kebakaran."],
-  ["Berapa standar suhu operasional Heat Pump / tangki air panas rumah sakit untuk mencegah pertumbuhan bakteri Legionella?","25 – 35 °C","38 – 42 °C","55 – 60 °C","90 – 100 °C",2,"Bakteri Legionella berkembang biak di suhu 20–45 °C; menjaga tangki air panas di 55–60 °C efektif menekan risiko kontaminasi biologis."],
-  ["Apa fungsi selector switch pada posisi \"AUTO\" untuk pompa transfer GWT / booster air bersih saat operasional normal?","Pompa mati total dan tidak akan menyala","Pompa menyala/mati otomatis mengikuti sensor pelampung (WLC) atau pressure switch","Pompa terus bekerja tanpa batas meski tangki penuh","Pompa dalam kondisi rusak mekanis",1,"Mode AUTO memastikan kontinuitas suplai air bersih tanpa risiko tangki meluap atau pompa berjalan kering (dry-run)."],
-  ["Berapa rentang tekanan normal jaringan pipa Gas Medis Oksigen (O2) pada outlet ruang perawatan rumah sakit?","0,5 – 1,0 Bar","4,0 – 5,0 Bar (sekitar 50–55 PSI)","12,0 – 15,0 Bar","25,0 Bar",1,"Outlet Oksigen medis standar bekerja pada tekanan 4,0 – 5,0 Bar agar flowmeter, ventilator, dan mesin anestesi berfungsi akurat."],
-  ["Pada sistem pompa pemadam kebakaran, urutan kerja otomatis pompa saat tekanan pipa turun bertahap adalah:","Diesel Pump → Electric Pump → Jockey Pump","Jockey Pump → Electric Main Pump → Diesel Fire Pump (backup)","Hanya Jockey Pump yang menyala saat kebakaran besar","Semua pompa dinyalakan manual dari pos satpam",1,"Jockey Pump menjaga tekanan kebocoran minor, Electric Main Pump mengambil alih saat hydrant dibuka, dan Diesel Pump menjadi cadangan utama bila listrik padam."],
-  ["Apa prinsip dasar Lockout/Tagout (LOTO) sebelum teknisi memperbaiki mesin berputar atau panel listrik?","Cukup memberi tahu teman kerja secara lisan","Memutus sumber energi, mengunci sakelar/isolator, memasang label identitas, dan verifikasi nol tegangan","Memakai sarung tangan kain biasa tanpa mematikan daya","Mematikan lampu ruangan saja",1,"LOTO mencegah penyalaan mesin/listrik secara tidak sengaja oleh orang lain selama teknisi melakukan perawatan atau perbaikan."],
-  ["Mengapa pintu darurat tangga kebakaran (fire exit) wajib selalu tertutup rapat namun tidak boleh digembok dari dalam?","Agar menghambat asap & api masuk ke tangga darurat, tetapi tetap bisa didorong cepat saat evakuasi","Supaya teknisi lebih mudah menyimpan material di tangga","Agar suhu ruang tangga menjadi lebih panas","Hanya untuk kerapian estetika lorong",0,"Fire door dengan panic bar mencegah penjalaran asap/api sekaligus menjamin jalur evakuasi pasien dan staf selalu bebas hambatan."],
-  ["Apa standar warna helm keselamatan proyek/K3 umum bagi teknisi operasional atau area pekerjaan konstruksi di RS?","Tidak wajib memakai APD selama pekerjaan cepat","Wajib memakai APD sesuai risiko kerja (helm safety, sepatu safety, sarung tangan isolasi/kerja)","Cukup memakai sandal jepit agar nyaman","Hanya memakai topi kain biasa",1,"Kepatuhan APD (helm, sepatu safety, sarung tangan sesuai bahaya listrik/mekanik, dan body harness untuk ketinggian > 1,8 m) adalah syarat mutlak K3RS."],
-  ["Dalam serah terima pekerjaan (operan shift) FMS, informasi apa yang paling penting dicatat agar tindak lanjut tidak terputus?","Hanya nama teknisi yang masuk shift berikutnya","Lokasi/alat, kondisi terakhir, tindakan yang sudah dilakukan, pekerjaan belum tuntas, dan PIC/tim penerima","Cukup menulis kata \"aman\" pada semua kejadian","Tidak perlu dicatat jika pekerjaan belum selesai",1,"Catatan operan yang spesifik mencegah salah penanganan, mempercepat penyelesaian kendala, dan menjaga akuntabilitas operasional 24 jam."],
-  ["Berapa ketinggian minimal pekerjaan yang mewajibkan penggunaan Full Body Harness dan izin kerja ketinggian (Working at Height)?","Di atas 1,8 meter","Hanya di atas 10 meter","Hanya di atas 25 meter","Tidak pernah diwajibkan",0,"Sesuai standar K3, pekerjaan pada ketinggian >= 1,8 meter wajib menggunakan pelindung jatuh (full body harness) dan pengawasan keselamatan."],
-  ["Mengapa pengujian arus bocor (Electrical Safety / Leakage Current Test) sesuai IEC 62353 sangat krusial pada alat elektromedik?","Mencegah bahaya microshock/macroshock pada pasien yang terhubung langsung ke elektroda/sensor medis","Untuk mempercepat pengisian baterai alat","Supaya konsumsi listrik alat meningkat","Hanya syarat formalitas tanpa dampak keselamatan pasien",0,"Arus bocor sekecil puluhan mikroampere dapat memicu fibrilasi ventrikel pada pasien dengan akses langsung ke jantung (applied part tipe CF)."],
-  ["Apa fungsi utama Infusion Pump dan Syringe Pump serta parameter utama yang diuji saat kalibrasi?","Menghisap cairan tubuh; parameter tekanan vakum","Mengalirkan cairan/obat presisi ke pasien; parameter akurasi laju alir (flow rate) dan tekanan oklusi (occlusion)","Mengukur suhu ruangan; parameter kelembapan","Merekam grafik otak; parameter impedansi",1,"Ketepatan flow rate dan deteksi oklusi pada infusion/syringe pump memastikan dosis obat kritis tidak kurang atau berlebih."],
-  ["Parameter vital apa saja yang umumnya diverifikasi saat PPM dan kalibrasi Patient Monitor?","ECG, SpO2, NIBP, Respirasi, dan Temperatur","Hanya kecerahan layar LCD saja","Berat fisik casing dan warna stiker","Kecepatan roda troli monitor",0,"Seluruh parameter pemantauan klinis (ECG, SpO2, NIBP, Resp, Temp) beserta fungsi alarm visual & audio wajib akurat sebelum alat digunakan."],
-  ["Langkah pertama troubleshooting ketika ruang ICU melaporkan grafik ECG pada Patient Monitor penuh noise / tidak terbaca adalah:","Langsung membongkar mainboard dan mengganti CPU","Verifikasi keluhan, periksa kondisi kabel lead/elektroda, kontak kulit pasien, dan grounding sumber listrik","Mematikan seluruh alarm ICU secara permanen","Membuang monitor ke gudang",1,"Sebagian besar gangguan sinyal ECG disebabkan kabel lead putus, elektroda kering, atau interferensi grounding — selalu cek dari aksesoris & suplai dulu."],
-  ["Mengapa Defibrillator di IGD/ICU wajib menjalani uji fungsi discharge energi dan pemeriksaan baterai secara berkala?","Agar baterai cepat habis untuk diganti baru","Memastikan energi kejut (Joule) akurat, sinkronisasi kardioversi bekerja, dan alat siap pakai dalam hitungan detik saat henti jantung","Supaya layar terlihat lebih terang","Untuk memenuhi kuota listrik rumah sakit",1,"Defibrillator adalah alat life-saving kritikal; keterlambatan pengisian energi atau baterai lemah dapat berakibat fatal pada kondisi darurat."],
-  ["Sebelum Ventilator ICU digunakan untuk pasien baru setelah perbaikan/PPM, prosedur wajib apa yang harus dijalankan?","Langsung sambungkan ke pasien tanpa tes awal","Pre-use check (uji kebocoran sirkuit, kalibrasi O2 cell/flow sensor, uji alarm, dan simulasi test lung)","Hanya mengelap bodi luar dengan tisu basah","Melepas baterai cadangan internal",1,"Pre-use check memastikan tidak ada kebocoran breathing circuit, akurasi tidal volume/FiO2 tepat, dan seluruh alarm keselamatan aktif."],
-  ["Apa fungsi utama Sensor O2 (O2 Cell) pada Mesin Anestesi dan Ventilator?","Mengukur konsentrasi fraksi oksigen (FiO2) yang diberikan ke pasien secara real-time","Menghasilkan gas oksigen dari udara biasa","Mengukur tekanan darah pasien","Mendinginkan kompresor udara",0,"O2 cell bersifat consumable (umur pakai biasanya 1–2 tahun) dan wajib dikalibrasi/diganti berkala untuk mencegah pengiriman campuran gas hipoksik."],
-  ["Pada Electrosurgical Unit (ESU / Cauter), mengapa pemantauan Return Electrode Monitoring (REM / plat netral pasien) sangat penting?","Mencegah luka bakar termal pada kulit pasien akibat kontak plat netral yang tidak merata","Agar suara beep cauter lebih pelan","Untuk menghemat daya baterai ESU","Supaya pisau bedah tidak perlu disterilkan",0,"Sistem REM memutus output RF otomatis bila kontak return pad terlepas/buruk, mencegah risiko luka bakar serius di kamar operasi."],
-  ["Komponen apa pada mesin anestesi yang berfungsi mengubah agen anestesi cair menjadi uap dengan konsentrasi terukur?","Vaporizer","Suction Regulator","Humidifier biasa","Buzzer Alarm",0,"Vaporizer (seperti Sevoflurane/Isoflurane) memerlukan verifikasi output konsentrasi berkala agar dosis pembiusan aman dan akurat."],
-  ["Apa standar keamanan utama ketika menangani kebocoran gas medis pada regulator/flowmeter di ruang pasien?","Gunakan pelumas oli mesin pada drat oksigen","Tutup suplai/valve zona, jauhkan sumber api/oli/grease, ganti seal/O-ring standar medis, dan lakukan uji kebocoran","Tambal sementara menggunakan lakban plastik biasa","Biarkan saja selama suara desis kecil",1,"Oksigen bertekanan tinggi sangat mudah bereaksi eksplosif dengan oli/grease; perbaikan wajib menggunakan komponen bebas oli sesuai standar gas medis."],
-  ["Sesuai regulasi Kemenkes (Permenkes No. 54 Tahun 2015), berapa frekuensi minimal pengujian dan/atau kalibrasi alat kesehatan di rumah sakit?","Minimal 1 (satu) kali setiap 1 tahun (atau sesuai jadwal pabrikan jika lebih singkat)","Setiap 5 tahun sekali","Hanya sekali saat pembelian baru","Hanya ketika alat sudah rusak berat",0,"Pengujian & kalibrasi berkala minimal 1 tahun sekali wajib dilakukan oleh institusi penguji berwenang untuk menjamin akurasi dan legalitas laik pakai."],
-  ["Dokumen apa saja yang wajib diterima & diverifikasi Tim Biomedis saat serah terima (commissioning) alat medis baru?","Hanya kartu nama sales vendor","User/Service Manual, Sertifikat Kalibrasi/Uji Fungsi, Kartu Garansi, Berita Acara Uji Terima, dan bukti pelatihan user","Brosur promosi warna-warni saja","Nota parkir pengiriman",1,"Kelengkapan dokumen commissioning menjadi dasar legal operasional, inventarisasi aset, pelatihan perawat/dokter, dan klaim garansi."],
-  ["Apa arti label berwarna MERAH (\"Tidak Laik Pakai\") setelah pengujian/kalibrasi alat kesehatan?","Alat boleh tetap digunakan untuk pasien darurat","Alat wajib ditarik dari pelayanan, diisolasi/diperbaiki, dan tidak boleh dipakai hingga lulus uji ulang","Alat hanya perlu dilap bodinya","Alat siap dipindahkan ke ruangan lain",1,"Alat berstatus Tidak Laik Pakai melampaui batas toleransi keselamatan/akurasi sehingga dilarang keras digunakan pada pasien."],
-  ["Mengapa setiap perpindahan (mutasi) alat medis antar ruangan harus dicatat dalam form Mutasi Alat & diperbarui di daftar inventaris?","Agar lokasi aset selalu terlacak untuk jadwal PPM, kalibrasi, recall pabrikan, dan audit akreditasi RS","Hanya untuk menambah pekerjaan administrasi","Supaya alat tidak perlu dikalibrasi lagi","Agar ruangan lain tidak tahu keberadaan alat",0,"Ketertelusuran lokasi aset medis sangat penting untuk kepastian pelaksanaan PPM tepat waktu dan respon cepat apabila ada Field Safety Notice (recall)."],
-  ["Setelah perbaikan alat medis selesai dilakukan oleh teknisi internal atau vendor, bukti dokumentasi apa yang wajib dilengkapi?","Berita Acara / Form Servis Perbaikan, rincian spare part, hasil uji fungsi akhir, tanda tangan user/kanit, dan update histori alat","Cukup pesan singkat tanpa arsip","Tidak perlu tanda tangan ruangan pengguna","Hanya foto kardus spare part",0,"Dokumentasi perbaikan lengkap menjaga histori teknis alat (equipment history) untuk evaluasi keandalan dan perencanaan penggantian alat."],
-  ["Pada alat Centrifuge Laboratorium, apa pemeriksaan keselamatan mekanis terpenting selama PPM rutin?","Fungsi pengunci tutup (lid interlock), keseimbangan rotor, pemeriksaan retakan rotor, dan akurasi kecepatan RPM","Mengganti warna cat penutup atas","Melepas sakelar pengaman tutup agar lebih cepat dibuka","Menyiram bagian dalam motor dengan deterjen",0,"Interlock tutup mencegah tutup terbuka saat rotor berputar ribuan RPM, sementara rotor retak atau tidak seimbang dapat pecah berbahaya."],
-  ["Pada alat USG (Ultrasonografi), tindakan perawatan harian apa yang salah dan dapat merusak kristal piezoelektrik probe/transduser?","Membersihkan gel segera setelah pemeriksaan dengan tisu lembut dan desinfektan yang direkomendasikan pabrikan","Menjatuhkan probe, menekuk tajam kabel probe, atau merendam konektor probe ke dalam cairan","Menyimpan probe di holder khusus saat tidak digunakan","Menggunakan gel USG medis yang sesuai",1,"Probe USG sangat sensitif terhadap benturan mekanis dan cairan kimia korosif; kerusakan kristal menyebabkan dropout/garis hitam pada citra diagnostik."],
-  ["Mengapa alat Micropipette di Laboratorium memerlukan kalibrasi berkala meskipun tidak menggunakan listrik?","Karena keausan piston/seal dapat menggeser volume mikroliter yang langsung mempengaruhi akurasi hasil pemeriksaan laboratorium pasien","Hanya karena terbuat dari plastik","Supaya pipet menjadi lebih berat","Micropipette sebenarnya tidak pernah perlu dikalibrasi",0,"Deviasi volume kecil pada micropipette dapat menyebabkan kesalahan kadar reagen dan bias pada hasil diagnosis lab klinis."],
-  ["Apa yang harus dilakukan Tim Biomedis saat menerima pemberitahuan \"Field Safety Notice / Product Recall\" dari prinsipal alat medis?","Mengabaikan surat karena alat masih menyala","Segera melacak nomor seri (S/N) di inventaris aset, mengkarantina/menindaklanjuti unit terdampak bersama unit klinis & vendor, dan mendokumentasikan penyelesaiannya","Menghapus data nomor seri alat dari daftar inventaris","Menunggu jadwal akreditasi tahun depan",1,"Manajemen recall yang cepat (syarat standar akreditasi RS MFK) melindungi pasien dari potensi cacat produk atau malfungsi fatal."],
-  ["Faktor utama apa yang menentukan prioritas interval PPM (misalnya 3 bulan, 6 bulan, atau 12 bulan) pada manajemen risiko alat kesehatan?","Tingkat risiko klinis alat (life-support vs umum), frekuensi pemakaian, rekomendasi pabrikan, dan histori kerusakan","Warna bodi alat medis","Luas ruangan tempat alat diletakkan saja","Urutan abjad nama merek alat",0,"Risk-based maintenance (seperti kriteria Fennigkoh-Smith) memprioritaskan alat berisiko tinggi (ventilator, defibrillator, anestesi, infus pump) agar selalu siap dan aman."],
-  ["Berapa rentang kelembapan relatif (RH) ideal yang dijaga di Ruang Operasi (OT) rumah sakit untuk mencegah pertumbuhan mikroba dan listrik statis?","15 – 25 %","45 – 60 %","75 – 90 %","90 – 100 %",1,"Kelembapan relatif 45–60% mencegah berkembangnya jamur/bakteri sekaligus menghindari udara terlalu kering yang memicu listrik statis pada perangkat medis."],
-  ["Apa penyebab paling umum terjadinya kenaikan temperatur kondensor (high condenser approach) pada unit Water-Cooled Chiller?","Tube kondensor kotor/berkerak (fouling) atau aliran air cooling tower menurun","Lampu ruang chiller dalam kondisi menyala","Filter udara di lobi rumah sakit terlalu bersih","Tekanan gas medis O2 meningkat",0,"Scaling/fouling di tube kondensor menghambat perpindahan panas sehingga approach temperature naik dan efisiensi chiller turun drastis."],
-  ["Untuk ruang isolasi pasien infeksi airborne (seperti TB/COVID-19), arah tekanan ruangan harus dijaga dalam kondisi apa?","Tekanan positif tinggi terhadap koridor","Tekanan negatif terhadap ruang anteroom/koridor dengan exhaust melalui HEPA filter","Tekanan netral tanpa exhaust fan","Sirkulasi tertutup 100% tanpa fresh air",1,"Ruang isolasi airborne wajib bertekanan negatif agar udara terkontaminasi tidak bocor ke koridor dan dibuang aman melewati filtrasi HEPA."],
-  ["Apa fungsi komponen Motorized 2-Way / 3-Way Control Valve pada pipa chilled water unit AHU?","Mengatur debit aliran air dingin secara proporsional sesuai setpoint suhu ruangan","Menambah tekanan listrik ke motor blower","Menyaring debu berukuran 0,3 mikron","Membuang air kondensasi dari drain pan",0,"Motorized valve membuka/menutup proporsional berdasarkan sinyal sensor suhu agar temperatur supply air stabil sesuai kebutuhan beban."],
-  ["Mengapa pembersihan rutin drain pan dan pipa kondensat pada AHU/FCU sangat penting di rumah sakit?","Hanya untuk menjaga cat bodi AHU tidak pudar","Mencegah genangan air pemicu jamur, Legionella, bau apek, dan kebocoran plafon","Agar putaran V-belt menjadi dua kali lebih cepat","Untuk menurunkan tegangan listrik 3 fasa",1,"Air kondensat yang menggenang di drain pan menjadi media tumbuh mikroorganisme/biofilm dan berisiko meluap merusak plafon area klinis."],
-  ["Apa tujuan utama pemeriksaan thermography (kamera infrared) pada busbar dan terminasi kabel di panel LVMDP/SDP?","Mendeteksi hot-spot akibat sambungan kendor, oksidasi, atau beban berlebih sebelum terjadi kebakaran panel","Mengukur kelembapan ruangan panel saja","Mengetahui warna isolasi kabel fasa","Menggantikan fungsi MCB sebagai pengaman hubung singkat",0,"Thermography menemukan anomali panas (hot-spot) secara non-kontak saat panel berbeban sehingga terminasi kendor dapat diperbaiki sebelum memicu arc flash."],
-  ["Berapa batas standar maksimal waktu transfer daya darurat (PLN padam hingga Genset menyuplai beban kritis) sesuai standar rumah sakit?","Maksimal 10 detik","Maksimal 5 menit","Maksimal 15 menit","Maksimal 30 menit",0,"Standar keselamatan fasilitas RS (NFPA 110 / Kemenkes) mensyaratkan genset darurat mampu start otomatis dan masuk beban kritis dalam waktu ≤ 10 detik."],
-  ["Apa risiko utama jika ketidakseimbangan beban fasa (R, S, T) pada panel distribusi terlalu tinggi?","Arus netral melonjak tinggi, transformator cepat panas, dan efisiensi daya menurun","Tegangan baterai genset otomatis menjadi 240V","Faktor daya (cos phi) otomatis menjadi 1,00","MCB tidak akan pernah trip saat hubung singkat",0,"Beban 3 fasa tidak seimbang memicu arus tinggi di penghantar netral, pemanasan berlebih pada trafo/kabel, dan penurunan kualitas tegangan."],
-  ["Mengapa ruangan baterai UPS sentral harus memiliki suhu terkendali sekitar 20–25 °C?","Suhu ruangan tinggi mempercepat degradasi kimia dan memangkas umur pakai baterai VRLA secara signifikan","Agar layar LCD UPS berwarna lebih cerah","Supaya frekuensi listrik naik menjadi 60 Hz","Karena baterai tidak dapat mengalirkan arus di atas 18 °C",0,"Setiap kenaikan suhu operasi di atas 25 °C (sekitar +8 hingga 10 °C) dapat memangkas masa pakai (design life) baterai VRLA hingga setengahnya."],
-  ["Apa fungsi Capacitor Bank yang terpasang pada panel utama LVMDP rumah sakit?","Memperbaiki faktor daya (cos phi) dan menghindari denda daya reaktif (kVARh) dari PLN","Menyimpan bahan bakar cadangan untuk genset","Mengubah listrik AC menjadi DC untuk lampu penerangan","Menahan sambaran petir langsung pada atap gedung",0,"Capacitor bank menyuplai daya reaktif kapasitif untuk mengompensasi beban induktif (motor/chiller) sehingga faktor daya tetap ideal (≥ 0,85–0,95)."],
-  ["Apa fungsi Jockey Pump dalam sistem pemadam kebakaran (Fire Hydrant & Sprinkler) rumah sakit?","Menjaga tekanan statis jaringan pipa tetap stabil akibat kebocoran mikro agar Electric/Diesel Fire Pump tidak sering start","Menggantikan seluruh kapasitas pompa utama saat kebakaran besar","Memompa air bersih ke ruang operasi","Menguras tangki solar genset secara otomatis",0,"Jockey pump berkapasitas kecil bertugas menjaga pressure header pipa hydrant tetap konstan terhadap fluktuasi kecil sebelum pompa utama bekerja."],
-  ["Berapa rentang tekanan kerja normal outlet Gas Medis Oksigen (O2) dan Udara Tekan Medis (Compressed Air) di wall outlet ruang perawatan?","0,5 – 1,0 bar","4,0 – 5,0 bar (sekitar 50–55 psi)","12 – 15 bar","25 – 30 bar",1,"Standar distribusi gas medis O2 dan Medical Air di outlet klinis berada di kisaran 4–5 bar (sekitar 400–500 kPa / 50–55 psi)."],
-  ["Apa fungsi utama sistem Reverse Osmosis (RO) pada instalasi pengolahan air khusus (seperti Hemodialisa/CSSD) di rumah sakit?","Menyaring ion terlarut, endotoksin, dan mikroorganisme melalui membran semipermeabel untuk menghasilkan air murni standar medis","Menambahkan klorin dosis tinggi ke air minum pasien","Meningkatkan kesadahan (hardness) air agar pipa berkerak","Memanaskan air hingga suhu 120 °C secara langsung",0,"Sistem RO menghasilkan air permeat dengan konduktivitas sangat rendah dan bebas kontaminan mikroba/kimia sesuai standar layanan medis kritis."],
-  ["Mengapa pemeriksaan level air pada Ground Water Tank (GWT) wajib dilakukan setiap hari?","Memastikan cadangan air bersih dan cadangan air pemadam kebakaran (fire reserve) selalu tersedia minimal 24–48 jam operasi","Hanya untuk memeriksa warna cat dinding ruang pompa","Agar meteran KWH PLN berputar lebih lambat","Supaya tekanan oksigen sentral meningkat",0,"Ketersediaan cadangan air di GWT sangat vital bagi operasional klinis, sanitasi, chiller, dan cadangan wajib pemadaman kebakaran rumah sakit."],
-  ["Apa warna identifikasi standar internasional/nasional pada pipa dan outlet Vakum Medis (Medical Vacuum/Suction)?","Putih","Kuning","Biru Tua","Merah Muda",1,"Sistem Vakum Medis (Suction) diidentifikasi dengan warna kuning (Oksigen putih/hijau sesuai standar lokal RS, N2O biru, Medical Air hitam-putih)."],
-  ["Apa kepanjangan dan tujuan prosedur LOTO saat teknisi melakukan perbaikan panel listrik atau mesin berputar?","Lock Out Tag Out — mengunci dan memberi label sumber energi agar peralatan tidak menyala tak sengaja saat dikerjakan","Log On Turn On — menyalakan seluruh mesin secara bersamaan","Load Over Test Operation — membebani panel hingga trip","Line Out Thermal Order — mengecat ulang pipa utilitas",0,"LOTO (Lock Out Tag Out) mencegah pelepasan energi berbahaya (listrik, mekanik, hidrolik) secara tidak sengaja saat teknisi sedang bekerja."],
-  ["Dalam sistem kode darurat rumah sakit, kode warna \"Code Red\" menandakan kejadian apa?","Kebakaran atau asap di area rumah sakit","Henti jantung pasien","Ancaman bom atau keamanan gedung","Tumpahan bahan kimia B3 ringan",0,"Code Red adalah kode darurat standar rumah sakit untuk kejadian kebakaran/asap; tim FMS segera merespons pengamanan utilitas, hydrant, dan panel listrik."],
-  ["Saat pekerjaan renovasi/sipil dilakukan di dekat area perawatan pasien, dokumen penilaian risiko infeksi apa yang wajib dibuat sebelum kerja dimulai?","ICRA (Infection Control Risk Assessment) untuk pengendalian debu dan partisi area kerja","Surat izin parkir kendaraan proyek saja","Daftar harga cat tembok terbaru","Bukti pembayaran rekening listrik bulan lalu",0,"ICRA wajib disetujui bersama tim PPI sebelum pekerjaan konstruksi/perbaikan sipil guna mencegah penyebaran spora jamur (seperti Aspergillus) ke pasien."],
-  ["Apa tindakan pertama yang benar jika terjadi pemadaman listrik mendadak dan lift penumpang berhenti di antara lantai dengan penumpang di dalamnya?","Tenangkan penumpang lewat interkom, pastikan status ARD/genset, dan lakukan evakuasi sesuai SOP MRL/ruang mesin oleh teknisi terlatih","Membuka paksa pintu lift dari luar menggunakan linggis saat daya masih hidup","Mematikan seluruh jaringan air bersih gedung","Meninggalkan lokasi sampai keesokan harinya",0,"Komunikasi tenang via interkom dan prosedur penyelamatan manual yang aman (memutus main breaker sebelum membuka rem/pintu sesuai SOP) mencegah kecelakaan fatal."],
-  ["Mengapa serah terima (handover) antar shift teknisi FMS wajib mencatat pekerjaan yang belum selesai beserta status utilitas kritis?","Menjamin kesinambungan pengawasan 24/7, mencegah missed follow-up, dan mempercepat respons jika terjadi gangguan di shift berikutnya","Sekadar formalitas tanpa perlu dibaca shift berikutnya","Untuk menghapus riwayat kerusakan peralatan","Agar teknisi shift berikutnya tidak perlu melakukan patroli",0,"Handover tertulis yang akurat menjaga kontinuitas keselamatan utilitas rumah sakit 24 jam tanpa jeda informasi antar shift."],
-  ["Apa perbedaan utama antara applied part tipe BF dan tipe CF menurut standar IEC 60601-1?","Tipe CF (Cardiac Floating) memiliki batas arus bocor pasien jauh lebih ketat karena dapat kontak langsung dengan jantung","Tipe CF hanya dipakai untuk alat non-listrik","Tipe BF memiliki baterai dua kali lebih besar dari CF","Tidak ada perbedaan batas arus bocor di antara keduanya",0,"Applied part tipe CF dirancang untuk kontak langsung dengan jantung (microshock protection), sehingga batas arus bocornya paling ketat (≤ 10 µA normal condition)."],
-  ["Saat menguji akurasi laju aliran (flow rate) Infusion Pump atau Syringe Pump dengan IDA (Infusion Device Analyzer), berapa toleransi akurasi tipikal yang umum diterima pabrikan?","± 2% hingga ± 5% (sesuai spesifikasi masing-masing alat)","± 25%","± 50%","Bebas selama cairan menetes",0,"Infusion/syringe pump memerlukan presisi dosis tinggi; umumnya syringe pump memiliki toleransi sekitar ±2–3% dan volumetric infusion pump sekitar ±5%."],
-  ["Apa penyebab paling sering pembacaan SpO2 pada Patient Monitor gagal muncul atau tidak stabil padahal modul masih normal?","Kabel sensor SpO2 patah/intermittent, perfusi perifer pasien rendah, gerakan berlebih, atau gangguan cahaya ambient kuat","Kertas printer ECG habis","Manset NIBP tidak terpasang di kaki","Lampu indikator ruangan terlalu redup",0,"Sensor SpO2 optik sangat sensitif terhadap kerusakan kabel/LED probe, perfusi rendah, artefak gerak, dan paparan cahaya luar berlebih."],
-  ["Mengapa pengujian kebocoran udara (leak test) pada sistem NIBP Patient Monitor wajib dilakukan saat PPM?","Kebocoran kecil pada selang, konektor, atau manset menyebabkan pengukuran tekanan darah meleset atau error timeout","Agar suara beep monitor menjadi lebih keras","Untuk meningkatkan resolusi layar monitor","Supaya elektroda ECG menempel lebih kuat",0,"Kebocoran pneumatik mengganggu kurva osilometri saat deflasi manset sehingga nilai sistolik/diastolik menjadi tidak akurat."],
-  ["Kapan pemeriksaan baterai internal pada Patient Monitor dan Syringe Pump harus dilakukan oleh teknisi Biomedis?","Secara rutin saat PPM (cek kapasitas backup, indikator charging, dan usia baterai) agar tidak mati mendadak saat transfer pasien","Hanya setelah alat mati total di depan pasien","Tidak perlu diperiksa karena baterai bertahan seumur hidup","Hanya saat pemasangan pertama kali dari pabrik",0,"Alat pemantau dan terapi infus sering digunakan saat transport pasien atau gangguan listrik, sehingga kesehatan baterai wajib dipastikan berkala."],
-  ["Apa fungsi utama Flow Sensor pada sirkuit pernapasan Ventilator ICU?","Mengukur aliran inspirasi/ekspirasi dan menghitung volume tidal (VT) secara akurat untuk kontrol ventilasi dan alarm","Mengisi ulang daya baterai ventilator","Mendinginkan layar sentuh ventilator","Menghasilkan gelombang kejut listrik defibrilasi",0,"Flow sensor memberikan umpan balik real-time aliran dan volume napas; sensor kotor/lembap atau tidak terkalibrasi memicu error volume tidal."],
-  ["Pada Mesin Anestesi, apa tujuan sistem pengaman Hypoxic Guard (O2/N2O ratio controller)?","Mencegah pemberian campuran gas hipoksik dengan memastikan konsentrasi Oksigen minimal (≥ 25%) saat N2O dialirkan","Mempercepat penguapan agen anestesi hingga 100%","Mematikan lampu ruang operasi secara otomatis","Menambah tekanan vakum suction secara otomatis",0,"Hypoxic guard melindungi pasien dari kekurangan oksigen dengan mengunci rasio aliran O2 dan N2O agar fraksi oksigen tidak pernah jatuh di bawah batas aman."],
-  ["Mengapa pengujian energi keluaran (delivered energy) pada Defibrillator harus menggunakan Defibrillator Analyzer dengan beban standar 50 Ohm?","Beban 50 Ohm menyimulasikan impedansi transtorakal tubuh manusia agar akurasi energi (Joule) dan bentuk gelombang bifasik terukur aman","Karena alat tidak bisa menyala tanpa kabel 50 meter","Untuk menguji kecerahan tombol panel saja","Agar baterai defibrillator cepat habis",0,"Impedansi standar 50 Ohm merupakan acuan IEC 60601-2-4 untuk memverifikasi akurasi energi kejut, waktu pengisian (charge time), dan sinkronisasi kardioversi."],
-  ["Apa peran Oxygen Cell (O2 Sensor) pada Ventilator dan Mesin Anestesi, dan mengapa memiliki masa pakai terbatas?","Memantau persentase FiO2 secara real-time; elemen elektrokimianya mengalami degradasi alami sehingga perlu kalibrasi rutin dan penggantian berkala","Memproduksi gas oksigen dari udara ruangan secara permanen","Menyaring debu kasar di bawah roda troli","Mengukur tekanan darah non-invasif pasien",0,"Sel oksigen elektrokimia (galvanic) habis secara kimiawi (umumnya 1–2 tahun) sehingga wajib dikalibrasi 21%/100% dan diganti sebelum gagal baca."],
-  ["Pada Electrosurgical Unit (ESU / Cauter), apa fungsi fitur REM/CQM (Return Electrode Monitoring)?","Memantau kualitas kontak grounding pad pasien dan memutus output otomatis jika kontak kurang agar tidak terjadi luka bakar","Menambah daya potong hingga dua kali lipat tanpa batas","Mengatur suhu AC ruang operasi","Merekam suara dokter selama tindakan operasi",0,"Sistem pemantau elektroda netral (REM/CQM) mendeteksi kenaikan impedansi pada patient plate split-pad dan menghentikan energi RF demi mencegah luka bakar pasien."],
-  ["Apa arti ketertelusuran metrologi (metrological traceability) pada alat ukur/analyzer yang digunakan untuk kalibrasi alat kesehatan?","Hasil ukur alat kalibrator terhubung melalui rantai kalibrasi tak terputus ke standar nasional/internasional (SI) dengan ketidakpastian terukur","Alat ukur dibeli dari toko daring dengan harga termurah","Alat ukur memiliki stiker warna-warni dari teknisi internal","Alat ukur tidak perlu dikalibrasi ulang selama masih menyala",0,"Ketertelusuran metrologi (misalnya sertifikat terakreditasi KAN/ISO 17025) menjamin akurasi hasil uji dan keabsahan hukum sertifikat kalibrasi alat kesehatan."],
-  ["Tindakan apa yang wajib dilakukan teknisi Biomedis jika sebuah alat kesehatan dinyatakan TIDAK LAIK PAKAI saat pengujian/kalibrasi?","Pasang label Merah/Tidak Laik Pakai, karantina/tarik dari layanan klinis, dan laporkan ke unit terkait untuk perbaikan atau penonaktifan","Tetap biarkan dipakai pasien sambil menunggu bulan depan","Lepas stiker kalibrasi agar tidak terlihat saat audit","Pindahkan alat ke ruangan lain tanpa memberi tahu perawat",0,"Alat yang tidak memenuhi ambang batas keselamatan/akurasi tidak boleh digunakan pada pasien dan harus segera dilabeli merah serta ditarik untuk tindak lanjut."],
-  ["Mengapa kalibrasi ulang wajib dilakukan setelah alat medis mengalami perbaikan besar (major repair) pada modul pengukuran atau sumber energi?","Penggantian komponen kritis dapat menggeser akurasi dan parameter keselamatan sehingga kelayakan alat harus diverifikasi kembali sebelum dipakai pasien","Hanya untuk mengganti tanggal di stiker tanpa pengujian","Karena warna casing alat berubah","Tidak diperlukan jika jadwal tahunan masih 6 bulan lagi",0,"Sesuai prinsip mutu & Permenkes pengujian alkes, setiap alat yang mengalami perbaikan/penggantian komponen kritis wajib diuji fungsi dan dikalibrasi ulang."],
-  ["Informasi minimal apa yang harus tercantum pada label stiker kalibrasi/PPM yang ditempel di badan alat kesehatan?","Status laik pakai, tanggal pelaksanaan uji/kalibrasi, tanggal jatuh tempo berikutnya, dan identitas pelaksana/lembaga penguji","Nama pasien terakhir yang menggunakan alat","Harga beli alat dan diskon pembelian","Nomor telepon pribadi teknisi saja",0,"Label yang jelas memudahkan perawat/dokter memverifikasi seketika sebelum tindakan bahwa alat masih dalam masa laik pakai dan terkalibrasi."],
-  ["Apa fungsi utama sistem inventaris alat kesehatan berbasis QR Code / nomor aset unik di rumah sakit?","Mempercepat identifikasi spesifikasi alat, pelacakan riwayat PPM/kalibrasi/perbaikan, dan pelaporan kerusakan akurat per unit","Menggantikan kebutuhan perawatan fisik pada alat","Membuat alat tidak perlu terhubung ke sumber listrik","Menghapus kewajiban uji keselamatan listrik",0,"Kode aset/QR unik menghubungkan unit fisik dengan seluruh catatan siklus hidup (life-cycle history), jadwal PPM, sertifikat kalibrasi, dan tiket perbaikan."],
-  ["Apa prosedur pembersihan dan perawatan yang benar untuk probe/transducer USG agar elemen kristal piezoelektrik tidak rusak?","Gunakan tisu lembut dan disinfektan yang direkomendasikan pabrikan (non-alkohol keras jika dilarang), hindari benturan/jatuh, dan jangan merendam konektor","Rendam seluruh probe beserta konektornya di cairan pemutih pekat selama 1 jam","Sterilkan probe USG di dalam autoclave suhu 134 °C","Sikat permukaan lensa akustik menggunakan sikat kawat halus",0,"Lensa akustik dan kristal piezoelektrik probe USG sangat rentan terhadap panas tinggi, benturan mekanis, dan bahan kimia korosif non-rekomendasi."],
-  ["Parameter keselamatan apa yang wajib diperiksa saat PPM Centrifuge di laboratorium klinik?","Keseimbangan rotor, fungsi interlock pengunci tutup (lid lock), akurasi kecepatan RPM (tachometer), dan timer","Tekanan gas oksigen masuk ke tabung sampel","Kejernihan suara speaker musik ruangan","Ketinggian plafon ruang laboratorium",0,"Lid interlock mencegah tutup terbuka saat rotor berputar kencang, sedangkan pengecekan RPM dan keseimbangan menjamin keselamatan operator dan mutu pemisahan sampel."],
-  ["Pada alat Autoclave / Steam Sterilizer di CSSD, indikator apa yang digunakan untuk memverifikasi efektivitas penetrasi uap dan sterilisasi secara berkala?","Indikator fisika (suhu/tekanan/waktu), kimia (Bowie-Dick/strip), dan biologi (spora) sesuai jadwal mutu CSSD","Hanya meraba hangatnya pintu luar autoclave dengan tangan","Mengukur berat bersih ruangan CSSD","Melihat warna kabel power autoclave",0,"Verifikasi tiga lapis (fisika, kimia termasuk uji vakum Bowie-Dick, dan biologi) memastikan sterilisasi instrumen bedah benar-benar tercapai."],
-  ["Apa kriteria umum dalam kajian penghapusan (decommissioning / condemnation) alat medis yang sudah tidak ekonomis?","Biaya perbaikan melampaui batas wajar nilai alat, suku cadang diskontinu (EOL/EOS), sering rusak berulang, atau tidak lagi memenuhi standar keselamatan","Alat baru berusia 6 bulan namun warnanya kurang disukai","Kabel power terlepas dari stopkontak dinding","User belum membaca buku panduan penggunaan",0,"Keputusan penghapusan aset medis didasarkan pada kajian teknis-ekonomis (EOL/EOS, ketersediaan spare part, frekuensi downtime, dan keamanan klinis)."],
-  ["Saat terjadi insiden keselamatan pasien yang diduga melibatkan kegagalan fungsi alat medis, langkah awal apa yang wajib dilakukan terhadap alat tersebut?","Amankan/karantina alat beserta seluruh aksesori dan setting terakhirnya (jangan diubah/dihapus lognya) untuk investigasi bersama tim KPRS","Segera reset factory dan hapus seluruh memori alarm alat","Buang seluruh selang/kabel aksesori ke tempat sampah sebelum diperiksa","Langsung pindahkan alat untuk dipakai pasien lain",0,"Mengamankan kondisi alat beserta aksesori dan log alarmnya sangat penting untuk analisis akar masalah (RCA) bersama Komite Keselamatan Pasien RS."]
+  ["Pada beban penuh, berapa kisaran suhu Chilled Water Supply (CHWS) yang umumnya dijaga pada chiller gedung rumah sakit?", "2–4 °C", "6–9 °C", "12–15 °C", "18–22 °C", 1, "Jawaban benar B. CHWS umumnya dijaga sekitar 6–9 °C saat beban penuh agar coil AHU/FCU mampu mendinginkan dan mengeringkan udara suplai; nilai persisnya mengikuti setpoint dan design plant MHKN. Pilihan A salah karena 2–4 °C terlalu rendah dan berisiko pembekuan coil serta boros energi chiller. Pilihan C salah karena 12–15 °C terlalu hangat untuk mendinginkan dan mengeringkan udara suplai saat beban penuh. Pilihan D salah karena 18–22 °C mendekati suhu ruangan sehingga coil hampir tidak memberi efek pendinginan. Di lapangan: catat nilai ukur dan setpoint, periksa sensor, filter, valve, dan damper terkait, bandingkan dengan nilai design, lalu eskalasikan serta tulis hasilnya di ceklis dan operan shift. Rujukan SPO web: belum ada SPO terkait di Perpustakaan SPO web; isi soal adalah prinsip umum/manual dan tidak mengklaim SPO MHKN. Catatan penerapan SPO: Tidak ada SPO tata udara; angka lokal (CHWS/ACH/RH/tekanan OT) belum terverifikasi SPO. Soal prinsip umum boleh aktif tanpa klaim SPO MHKN."],
+  ["Apa fungsi utama tekanan positif pada ruang operasi (OT) terhadap koridor di sekitarnya?", "Mencegah udara luar dan mikroorganisme masuk ke ruang operasi steril", "Menghemat konsumsi listrik harian sistem tata udara secara otomatis", "Mendinginkan ruangan dua kali lebih cepat dari kondisi biasanya", "Menaikkan kelembapan relatif ruangan hingga di atas 80%", 0, "Jawaban benar A. Tekanan positif memastikan aliran udara bersih keluar saat pintu dibuka, mencegah kontaminasi kuman/bakteri dari koridor masuk ke ruang steril. Pilihan B salah karena Tekanan positif justru membutuhkan energi fan; fungsinya bukan penghematan listrik otomatis. Pilihan C salah karena Kecepatan pendinginan ditentukan kapasitas coil dan debit udara, bukan arah tekanan ruangan. Pilihan D salah karena Kelembapan di atas 80% memicu jamur dan kondensasi, berlawanan dengan kebutuhan ruang operasi. Di lapangan: verifikasi pembacaan dengan alat ukur pembanding bila ragu, telusuri penyebab dari suplai sampai terminal ruangan, lakukan tindakan sesuai kewenangan, dan pantau ulang sampai parameter kembali stabil. Rujukan SPO web: belum ada SPO terkait di Perpustakaan SPO web; isi soal adalah prinsip umum/manual dan tidak mengklaim SPO MHKN. Catatan penerapan SPO: Tidak ada SPO tata udara; angka lokal (CHWS/ACH/RH/tekanan OT) belum terverifikasi SPO. Soal prinsip umum boleh aktif tanpa klaim SPO MHKN."],
+  ["Menurut ASHRAE 170, berapa total pergantian udara minimum (total ACH) untuk ruang operasi (operating room)?", "Minimal 6 ACH total", "Minimal 12 ACH total", "Minimal 20 ACH total", "Minimal 30 ACH total", 2, "Jawaban benar C. ASHRAE 170 mensyaratkan ruang operasi minimal 20 total ACH, termasuk komponen udara luar (outdoor air) tersendiri, untuk mengencerkan kontaminan dan menjaga arah aliran udara bersih di atas area bedah. Pilihan A salah karena 6 ACH adalah orde kebutuhan ruang perawatan umum, jauh di bawah kebutuhan pengenceran kontaminan ruang operasi. Pilihan B salah karena 12 ACH masih di bawah syarat total ACH ruang operasi menurut ASHRAE 170, meski lebih tinggi dari ruang biasa. Pilihan D salah karena 30 ACH melampaui syarat minimum; nilai sebesar itu bukan angka minimum yang ditetapkan ASHRAE 170. Di lapangan: ukur debit suplai AHU dan hitung ACH dari volume ruang, bandingkan dengan nilai design OT MHKN, periksa kondisi filter dan damper, lalu catat hasil serta eskalasikan bila di bawah design. Rujukan SPO web: belum ada SPO terkait di Perpustakaan SPO web; isi soal adalah prinsip umum/manual dan tidak mengklaim SPO MHKN. Catatan penerapan SPO: Tidak ada SPO tata udara; angka lokal (CHWS/ACH/RH/tekanan OT) belum terverifikasi SPO. Soal prinsip umum boleh aktif tanpa klaim SPO MHKN."],
+  ["Jika Delta-T (selisih suhu CHWR dan CHWS) pada Chiller terlalu rendah (< 2 °C) saat beban ruang tinggi, apa indikasi paling umum?", "Tegangan PLN turun drastis sehingga kompresor chiller berhenti total, dan ditinjau kembali pada shift berikutnya", "Refrigeran bekerja paling efisien saat beban ruang mencapai puncak", "Semua sensor suhu ruangan rusak bersamaan pada waktu yang sama", "Flow air dingin berlebih atau coil AHU/FCU kotor sehingga transfer panas buruk", 3, "Jawaban benar D. Low Delta-T syndrome umumnya disebabkan bypass valve terbuka, coil kotor/fouling, atau kelebihan aliran air sehingga penyerapan panas tidak maksimal. Pilihan A salah karena Tegangan PLN turun hingga kompresor berhenti adalah gangguan suplai, bukan pola low delta-T saat beban tinggi. Pilihan B salah karena Delta-T rendah menandakan transfer panas buruk, bukan kondisi refrigeran paling efisien. Pilihan C salah karena Kerusakan semua sensor bersamaan sangat tidak umum dibanding masalah aliran atau coil kotor. Di lapangan: verifikasi pembacaan dengan alat ukur pembanding bila ragu, telusuri penyebab dari suplai sampai terminal ruangan, lakukan tindakan sesuai kewenangan, dan pantau ulang sampai parameter kembali stabil. Rujukan SPO web: belum ada SPO terkait di Perpustakaan SPO web; isi soal adalah prinsip umum/manual dan tidak mengklaim SPO MHKN. Catatan penerapan SPO: Tidak ada SPO tata udara; angka lokal (CHWS/ACH/RH/tekanan OT) belum terverifikasi SPO. Soal prinsip umum boleh aktif tanpa klaim SPO MHKN."],
+  ["Jenis filter akhir apa yang dipasang pada suplai udara ruang operasi untuk menyaring partikel sangat halus?", "HEPA filter (efisiensi 99,97% pada partikel 0,3 mikron)", "Filter medium untuk debu halus tanpa kelas HEPA", "Filter karbon aktif untuk menghilangkan bau ruangan", "Pre-filter kasar untuk menangkap debu berukuran besar saja", 0, "Jawaban benar A. HEPA pada suplai ruang operasi menyaring 99,97% partikel 0,3 mikron termasuk pembawa mikroorganisme; pada isolasi airborne, HEPA juga penting di sisi exhaust agar udara terkontaminasi tersaring sebelum dibuang. Pilihan B salah karena Filter medium tidak mencapai efisiensi HEPA pada partikel 0,3 mikron yang disyaratkan. Pilihan C salah karena Karbon aktif menyerap bau dan gas, bukan filter akhir partikel untuk ruang operasi. Pilihan D salah karena Pre-filter kasar hanya menangkap debu besar dan tidak menyaring partikel pembawa mikroorganisme. Di lapangan: catat nilai ukur dan setpoint, periksa sensor, filter, valve, dan damper terkait, bandingkan dengan nilai design, lalu eskalasikan serta tulis hasilnya di ceklis dan operan shift. Rujukan SPO web: belum ada SPO terkait di Perpustakaan SPO web; isi soal adalah prinsip umum/manual dan tidak mengklaim SPO MHKN. Catatan penerapan SPO: Tidak ada SPO tata udara; angka lokal (CHWS/ACH/RH/tekanan OT) belum terverifikasi SPO. Soal prinsip umum boleh aktif tanpa klaim SPO MHKN."],
+  ["Apa tindakan pertama yang wajib dilakukan teknisi jika panel distribusi utama (MDP/SDP) mengalami trip mendadak?", "Biarkan panel padam dan menunggu listrik menyala dengan sendirinya", "Reset breaker sekali lalu tinggalkan panel tanpa pencatatan kejadian", "Langsung menaikkan kembali breaker berulang kali tanpa inspeksi penyebab", "Periksa indikasi trip dan kondisi beban sebelum breaker di-reset", 3, "Jawaban benar D. Re-set paksa tanpa mencari penyebab trip berisiko memicu arc flash, kebakaran panel, dan kerusakan peralatan medis sensitif. Pilihan A salah karena Panel yang trip tidak menyala sendiri; menunggu tanpa tindakan membiarkan beban kritis padam. Pilihan B salah karena Reset tanpa pencatatan menghilangkan jejak penyebab trip untuk tindak lanjut. Pilihan C salah karena Reset berulang tanpa inspeksi dapat memicu arc flash dan memperparah kerusakan panel. Di lapangan: jangan memaksa peralatan kembali beroperasi sebelum penyebab gangguan jelas; periksa indikasi proteksi, kondisi beban, dan riwayat alarm, kemudian uji fungsi setelah perbaikan. Rujukan SPO web: SPO/MHKN/FMS/098-00 LVMDP; 100-00 SDP/MDP; 107-00 ACB trip. Catatan penerapan SPO: Periksa indikasi/alarm & jangan paksa ACB abnormal sejalan SPO; prosedur reset trip tidak dirinci."],
+  ["Berapa kisaran tegangan baterai starter normal untuk sistem Genset 24 VDC dalam kondisi standby dengan charger aktif?", "10 – 12 VDC", "15 – 18 VDC", "26 – 27,6 VDC", "40 – 48 VDC", 2, "Jawaban benar C. Baterai 24V (dua aki 12V seri) dalam mode float charging normal berada di 26,0 – 27,6 VDC agar genset selalu siap cranking saat listrik PLN padam. Pilihan A salah karena 10–12 V adalah orde satu aki 12 V yang lemah, bukan sistem starter 24 V. Pilihan B salah karena 15–18 V terlalu rendah untuk dua aki seri yang sedang di-float charge. Pilihan D salah karena 40–48 V adalah orde sistem 48 V dan akan merusak baterai serta starter 24 V. Di lapangan: amankan area dan beban kritis terlebih dahulu, catat indikasi serta nilai ukur, periksa penyebab sesuai kewenangan dan LOTO bila diperlukan, lalu eskalasikan dan dokumentasikan kejadian. Rujukan SPO web: SPO/MHKN/FMS/093-00 Genset (aki/charger); 099/014 Panel Kontrol. Catatan penerapan SPO: Aki & pengisian diperiksa; rentang 26-27,6 VDC & governor/AVR tidak ditulis di SPO."],
+  ["Untuk beban kritis keselamatan jiwa (life safety) dengan sistem darurat Type 10, berapa target waktu maksimum genset mulai menyuplai beban setelah PLN padam?", "Maksimal 10 detik sejak PLN padam", "Maksimal 60 detik sejak PLN padam", "Maksimal 5 menit sejak PLN padam", "Maksimal 15 menit sejak PLN padam", 0, "Jawaban benar A. Sistem darurat Type 10 ditargetkan menyuplai beban kritis dalam 10 detik; selama jeda singkat itu beban life-support dan sistem kritis ditopang UPS agar tidak terputus. Pilihan B salah karena 60 detik adalah orde Type 60, terlalu lama untuk beban keselamatan jiwa yang ditargetkan Type 10. Pilihan C salah karena 5 menit membuat beban kritis bergantung terlalu lama pada UPS dan berisiko kehabisan cadangan baterai. Pilihan D salah karena 15 menit bukan target transfer beban kritis; itu lebih menyerupai waktu respons manual, bukan ATS/AMF otomatis. Di lapangan: uji transfer berkala dengan pencatatan waktu start genset sampai ATS berpindah, periksa baterai starter, charger, bahan bakar, dan alarm AMF, lalu laporkan penyimpangan dari target. Rujukan SPO web: SPO/MHKN/FMS/107-00 Peralihan PLN-Genset (tanpa target detik). Catatan penerapan SPO: SPO hanya memeriksa hasil peralihan, tidak menetapkan Type 10/10 detik. Tetap draft sampai kelas sistem MHKN dikonfirmasi."],
+  ["Mengapa pengujian Thermography (kamera thermal infrared) rutin dilakukan pada panel LVMDP dan SDP?", "Mengukur besar arus beban pada masing-masing fasa panel", "Menggantikan pengujian tahanan isolasi kabel distribusi", "Memeriksa kekencangan baut terminal secara mekanis langsung, sesuai kebiasaan yang berjalan di unit", "Mendeteksi hotspot sambungan longgar sebelum percikan atau kebakaran", 3, "Jawaban benar D. Thermography menemukan kenaikan suhu abnormal pada terminal, busbar, atau breaker akibat beban tidak seimbang maupun koneksi kendur sejak dini. Pilihan A salah karena Arus beban diukur dengan clamp meter, bukan kamera thermal. Pilihan B salah karena Tahanan isolasi diuji dengan insulation tester; thermography tidak menggantikannya. Pilihan C salah karena Thermography bersifat non-kontak dan tidak memeriksa kekencangan baut secara mekanis. Di lapangan: amankan area dan beban kritis terlebih dahulu, catat indikasi serta nilai ukur, periksa penyebab sesuai kewenangan dan LOTO bila diperlukan, lalu eskalasikan dan dokumentasikan kejadian. Ambang SPO/MHG/FGA/023-00: suhu panel ≤45 °C normal, 46–60 °C perlu perhatian, dan >60 °C berbahaya sehingga beban dihentikan bila perlu dan perbaikan segera dilakukan. Rujukan SPO web: SPO/MHG/FGA/023-00 Suhu Panel. Catatan penerapan SPO: Thermography/suhu panel rutin min 1x/tahun, utamakan beban puncak; tambah ambang <=45/46-60/>60 C di pembahasan."],
+  ["Apa fungsi utama UPS (Uninterruptible Power Supply) Online Double Conversion di area ICU, OT, dan Server RS?", "Menyediakan listrik cadangan tanpa jeda dan menstabilkan tegangan beban", "Menggantikan peran genset selama berhari-hari saat PLN padam, selama tidak ada alarm yang berbunyi", "Menaikkan faktor daya seluruh gedung secara otomatis", "Menurunkan frekuensi listrik beban menjadi 25 Hz", 0, "Jawaban benar A. UPS Online Double Conversion melindungi peralatan kritis dari mati mendadak, surge, maupun fluktuasi tegangan saat transisi PLN ke Genset. Pilihan B salah karena UPS hanya menjembatani waktu singkat sampai genset masuk, bukan berhari-hari. Pilihan C salah karena Perbaikan faktor daya adalah tugas capacitor bank, bukan fungsi utama UPS. Pilihan D salah karena UPS menjaga frekuensi keluaran nominal, bukan menurunkannya menjadi 25 Hz. Di lapangan: jangan memaksa peralatan kembali beroperasi sebelum penyebab gangguan jelas; periksa indikasi proteksi, kondisi beban, dan riwayat alarm, kemudian uji fungsi setelah perbaikan. Rujukan SPO web: SPO/MHKN/FMS/104-00 UPS; 091-00 Bypass; SPO/MHG/FGA/010-00 UPS Sentral. Catatan penerapan SPO: Fungsi UPS & bypass didukung SPO; double conversion tidak dirinci."],
+  ["Berapa kisaran tekanan statis yang umumnya dijaga pada header utama jaringan fire hydrant gedung rumah sakit?", "1,0 – 2,0 Bar", "3,0 – 4,0 Bar", "7,0 – 9,0 Bar", "16,0 – 20,0 Bar", 2, "Jawaban benar C. Tekanan statis header hydrant umumnya dijaga sekitar 7,0–9,0 bar dengan bantuan jockey pump agar jaringan siap bekerja; angka ini berbeda dari tekanan residual di titik slang terjauh saat air mengalir. Pilihan A salah karena 1–2 bar terlalu rendah untuk kesiapan header hydrant gedung bertingkat. Pilihan B salah karena 3–4 bar di bawah kisaran statis header yang umumnya dijaga untuk kesiapan pemadaman. Pilihan D salah karena 16–20 bar jauh di atas tekanan kerja jaringan dan membahayakan pipa serta fitting. Di lapangan: beri tahu unit pengguna yang terdampak, periksa tekanan atau level pada titik ukur, telusuri valve, pompa, dan jaringan terkait, siapkan cadangan bila layanan kritis, lalu catat dan eskalasikan. Rujukan SPO web: SPO/MHG/FGA/006-00 (jockey stop 8-10 bar). Catatan penerapan SPO: Kunci 7-9 bar tumpang tindih setting jockey 8-10 bar tetapi tekanan statis header design MHKN belum tertulis di SPO. Perbaiki pembahasan menyebut setting jockey, aktifkan setelah design dikonfirmasi."],
+  ["Berapa standar suhu operasional Heat Pump / tangki air panas rumah sakit untuk mencegah pertumbuhan bakteri Legionella?", "25 – 35 °C", "38 – 42 °C", "55 – 60 °C", "90 – 100 °C", 2, "Jawaban benar C. Legionella berkembang pada air hangat sekitar 20–45 °C; tangki air panas dijaga 55–60 °C untuk menekan pertumbuhannya, sedangkan suhu di titik pakai pasien dikendalikan katup pencampur agar tidak menimbulkan luka bakar. Pilihan A salah karena 25–35 °C berada dalam rentang pertumbuhan Legionella yang justru harus dihindari. Pilihan B salah karena 38–42 °C adalah suhu pakai yang nyaman tetapi ideal bagi perkembangbiakan Legionella di tangki. Pilihan D salah karena 90–100 °C boros energi, mempercepat kerak, dan sangat berbahaya bila sampai ke titik pakai. Di lapangan: isolasi hanya bagian yang bermasalah sesuai prosedur, verifikasi dengan gauge atau pengamatan aliran, lakukan perbaikan terencana, dan uji kembali sebelum jaringan dinyatakan normal. Catatan SPO: SPO/MHKN/FMS/097-00 dan SPO/MHG/FGA/021-00 mengatur air panas/boiler tetapi tidak menulis setpoint 55–60 °C; angka pada soal adalah prinsip anti-Legionella, bukan kutipan SPO. Rujukan SPO web: SPO/MHKN/FMS/097-00 Heat Pump; SPO/MHG/FGA/021-00 Boiler. Catatan penerapan SPO: SPO air panas ada tetapi tanpa setpoint 55-60 C; angka = prinsip anti-Legionella, bukan kutipan SPO."],
+  ["Apa fungsi selector switch pada posisi \"AUTO\" untuk pompa transfer GWT / booster air bersih saat operasional normal?", "Pompa mati total dan tidak akan menyala dalam kondisi apa pun", "Pompa menyala/mati otomatis mengikuti pelampung (WLC) atau pressure switch", "Pompa terus bekerja tanpa batas meski tangki sudah penuh", "Pompa hanya bekerja selama tombol manual ditekan terus-menerus, dan ditinjau kembali pada shift berikutnya", 1, "Jawaban benar B. Mode AUTO memastikan kontinuitas suplai air bersih tanpa risiko tangki meluap atau pompa berjalan kering (dry-run). Pilihan A salah karena Mode AUTO justru membuat pompa siap bekerja mengikuti kebutuhan level atau tekanan. Pilihan C salah karena Pompa yang terus bekerja saat tangki penuh berisiko meluap dan merusak motor. Pilihan D salah karena Menekan tombol manual terus-menerus adalah mode manual, bukan fungsi selector AUTO. Di lapangan: beri tahu unit pengguna yang terdampak, periksa tekanan atau level pada titik ukur, telusuri valve, pompa, dan jaringan terkait, siapkan cadangan bila layanan kritis, lalu catat dan eskalasikan. Rujukan SPO web: SPO/MHKN/FMS/101-00 Pompa Air Bersih; SPO/MHG/FGA/007-00 Pompa. Catatan penerapan SPO: AUTO/WLC & cycling sejalan SPO pompa; konfigurasi pressure tank/VSD MHKN tidak dirinci."],
+  ["Berapa rentang tekanan kerja normal gas medis oksigen (O2) pada outlet dinding ruang perawatan?", "8,0–10,0 bar (sekitar 116–145 psi)", "12,0–15,0 bar (sekitar 174–218 psi)", "0,5–1,0 bar (sekitar 7–15 psi)", "4,0–5,0 bar (sekitar 58–73 psi)", 3, "Jawaban benar D. Outlet oksigen medis bekerja pada 4,0–5,0 bar, setara sekitar 58–73 psi, agar flowmeter, ventilator, dan mesin anestesi menerima tekanan suplai sesuai spesifikasinya. Pilihan A salah karena 8–10 bar adalah orde tekanan jaringan distribusi sebelum regulator zona, bukan tekanan outlet pasien. Pilihan B salah karena 12–15 bar jauh di atas tekanan kerja outlet dan berbahaya bagi selang serta peralatan di sisi pasien. Pilihan C salah karena 0,5–1,0 bar terlalu rendah; alat terapi oksigen dan ventilator dapat kekurangan tekanan suplai. Di lapangan: baca gauge panel zona dan outlet dengan alat ukur terkalibrasi, bandingkan dengan rentang kerja, periksa regulator zona dan alarm tekanan, lalu eskalasikan ke PIC gas medis bila di luar rentang. Catatan SPO: SPO/MHG/FGA/003-00 dan 004-00 mewajibkan pemeriksaan tekanan gas medis tiap shift tetapi tidak menulis nilai 4,0–5,0 bar; angka pada soal adalah rentang prinsip umum, bukan kutipan SPO MHKN. Rujukan SPO web: SPO/MHG/FGA/003-00 & 004-00 (tanpa nilai tekanan). Catatan penerapan SPO: SPO mewajibkan cek tekanan tiap shift tetapi tidak menulis 4-5 bar; pembahasan jangan klaim angka dari SPO MHKN."],
+  ["Pada sistem pompa pemadam kebakaran, urutan kerja otomatis pompa saat tekanan pipa turun bertahap adalah:", "Jockey pump, lalu electric main pump, lalu diesel fire pump sebagai cadangan", "Hanya jockey pump yang bekerja, termasuk saat kebakaran besar", "Semua pompa dinyalakan manual oleh petugas keamanan gedung", "Diesel pump bekerja pertama, lalu electric pump, terakhir jockey pump, dan cukup dicatat pada ceklis harian", 0, "Jawaban benar A. Jockey Pump menjaga tekanan kebocoran minor, Electric Main Pump mengambil alih saat hydrant dibuka, dan Diesel Pump menjadi cadangan utama bila listrik padam. Pilihan B salah karena Jockey pump berkapasitas kecil dan tidak mampu memasok kebutuhan pemadaman besar. Pilihan C salah karena Sistem dirancang bekerja otomatis mengikuti penurunan tekanan, bukan menunggu perintah manual. Pilihan D salah karena Urutan terbalik; diesel adalah cadangan terakhir, bukan yang pertama bekerja. Di lapangan: beri tahu unit pengguna yang terdampak, periksa tekanan atau level pada titik ukur, telusuri valve, pompa, dan jaringan terkait, siapkan cadangan bila layanan kritis, lalu catat dan eskalasikan. Rujukan SPO web: SPO/MHG/FGA/006-00; SPO/MHKN/FMS/095/102/105-00. Catatan penerapan SPO: Urutan & cycling jockey sejalan SPO hydrant; angka setting hanya jockey stop 8-10 bar (MHG 006)."],
+  ["Apa prinsip dasar Lockout/Tagout (LOTO) sebelum teknisi memperbaiki mesin berputar atau panel listrik?", "Cukup memberi tahu rekan kerja secara lisan sebelum mulai bekerja, selama tidak ada alarm yang berbunyi", "Memutus sumber energi, mengunci isolator, memberi label, dan verifikasi nol tegangan", "Memakai sarung tangan kerja tanpa mematikan sumber daya peralatan", "Mematikan lampu ruangan tempat mesin atau panel berada", 1, "Jawaban benar B. LOTO mencegah penyalaan mesin/listrik secara tidak sengaja oleh orang lain selama teknisi melakukan perawatan atau perbaikan. Pilihan A salah karena Pemberitahuan lisan tidak mencegah orang lain menyalakan peralatan yang sedang dikerjakan. Pilihan C salah karena Sarung tangan tanpa memutus daya tidak menghilangkan bahaya sengatan atau gerak mesin. Pilihan D salah karena Mematikan lampu tidak mengisolasi sumber energi mesin atau panel yang dikerjakan. Di lapangan: jangan memaksa peralatan kembali beroperasi sebelum penyebab gangguan jelas; periksa indikasi proteksi, kondisi beban, dan riwayat alarm, kemudian uji fungsi setelah perbaikan. Rujukan SPO web: SPO/MHG/FGA/002-00 (LOTO panel); SPO/MHKN/FMS/094-00 Lift. Catatan penerapan SPO: LOTO disebut di SPO LVMDP; izin kerja/LOTO umum & ruang mesin lift belum ada SPO K3 khusus."],
+  ["Mengapa pintu darurat tangga kebakaran (fire exit) wajib selalu tertutup rapat namun tidak boleh digembok dari dalam?", "Memudahkan teknisi menyimpan material pekerjaan di area tangga, tanpa mengubah jadwal pemeliharaan rutin", "Menjaga suhu ruang tangga darurat tetap lebih panas", "Mengurangi bunyi pintu yang mengganggu area perawatan pasien", "Menghambat asap/api masuk tangga, tetapi tetap mudah dibuka saat evakuasi", 3, "Jawaban benar D. Fire door dengan panic bar mencegah penjalaran asap/api sekaligus menjamin jalur evakuasi pasien dan staf selalu bebas hambatan. Pilihan A salah karena Menyimpan material di tangga menghalangi jalur evakuasi dan menambah beban kebakaran. Pilihan B salah karena Tangga darurat harus bebas asap; suhu panas bukan tujuan pintu kebakaran tertutup. Pilihan C salah karena Fungsi pintu kebakaran adalah kompartementasi asap/api, bukan mengurangi bunyi. Di lapangan: hentikan pekerjaan yang tidak aman, amankan area dan orang di sekitarnya, komunikasikan risiko ke atasan serta unit terdampak, lalu lanjutkan hanya setelah pengendalian risiko terpenuhi. Rujukan SPO web: belum ada SPO terkait di Perpustakaan SPO web; isi soal adalah prinsip umum/manual dan tidak mengklaim SPO MHKN. Catatan penerapan SPO: Pintu darurat/fire exit tidak ada SPO-nya; prinsip umum."],
+  ["Apa kewajiban APD teknisi saat bekerja di area konstruksi/renovasi dan pekerjaan teknis berisiko di rumah sakit?", "Memakai APD sesuai risiko, misalnya helm, sepatu safety, dan sarung tangan", "APD cukup dipakai saat ada pengawas K3 yang memeriksa area kerja, sesuai kebiasaan yang berjalan di unit", "APD hanya wajib bila pekerjaan berlangsung lebih dari satu jam", "Cukup memakai topi kain dan sandal agar gerak lebih leluasa", 0, "Jawaban benar A. APD dipilih berdasarkan penilaian risiko pekerjaan: helm untuk risiko benturan benda jatuh, sepatu safety untuk kaki, sarung tangan sesuai bahaya mekanik/listrik/kimia, dan pelindung jatuh untuk kerja ketinggian. Pilihan B salah karena Kewajiban APD berlaku selama paparan risiko ada, bukan hanya ketika pengawas sedang melihat. Pilihan C salah karena Risiko cedera tidak menunggu satu jam; pekerjaan singkat tetap dapat menimbulkan kecelakaan serius. Pilihan D salah karena Topi kain dan sandal tidak melindungi kepala dari benda jatuh maupun kaki dari tusukan dan himpitan. Di lapangan: lakukan penilaian risiko dan izin kerja sebelum mulai, siapkan APD yang sesuai dan periksa kondisinya, gunakan selama pekerjaan, dan hentikan kerja bila APD wajib tidak tersedia. Rujukan SPO web: APD di SPO/MHG/FGA/002-00 & 023-00. Catatan penerapan SPO: Kewajiban APD sesuai risiko didukung; warna helm per jabatan tidak ada di SPO, jangan ditanyakan."],
+  ["Dalam serah terima pekerjaan (operan shift) FMS, informasi apa yang paling penting dicatat agar tindak lanjut tidak terputus?", "Hanya nama teknisi yang masuk pada shift berikutnya", "Lokasi/alat, kondisi terakhir, tindakan, pekerjaan belum tuntas, dan PIC penerima", "Cukup menulis kata 'aman' untuk semua kejadian selama shift", "Pekerjaan belum selesai tidak perlu dicatat untuk shift berikutnya, dan ditinjau kembali pada shift berikutnya", 1, "Jawaban benar B. Catatan operan yang spesifik mencegah salah penanganan, mempercepat penyelesaian kendala, dan menjaga akuntabilitas operasional 24 jam. Pilihan A salah karena Nama petugas saja tidak menyampaikan kondisi utilitas dan pekerjaan yang belum tuntas. Pilihan C salah karena Menulis 'aman' menyembunyikan gangguan yang masih membutuhkan tindak lanjut. Pilihan D salah karena Pekerjaan belum selesai justru paling wajib dicatat agar tidak terputus antar-shift. Di lapangan: hentikan pekerjaan yang tidak aman, amankan area dan orang di sekitarnya, komunikasikan risiko ke atasan serta unit terdampak, lalu lanjutkan hanya setelah pengendalian risiko terpenuhi. Rujukan SPO web: SPO/MHG-KN/FGA/027-00 & MHG 027 Pelaporan; 108-00 Perbaikan Alat. Catatan penerapan SPO: Pelaporan <=5/<=15 mnt & dokumentasi mendukung operan; format operan shift tidak dirinci."],
+  ["Berapa ketinggian minimal pekerjaan yang mewajibkan penggunaan Full Body Harness dan izin kerja ketinggian (Working at Height)?", "Hanya bila ketinggian pekerjaan melebihi 3 meter", "Hanya bila ketinggian pekerjaan melebihi 6 meter", "Hanya bila ketinggian pekerjaan melebihi 10 meter", "Di atas 1,8 meter dari permukaan pijakan di bawahnya", 3, "Jawaban benar D. Ambang yang umum dipakai untuk kewajiban pelindung jatuh adalah sekitar 1,8 meter; angka resmi, syarat izin kerja, dan pengawasannya mengikuti SPO K3 MHKN yang berlaku. Pilihan A salah karena Ambang 3 meter melewatkan risiko jatuh serius dari ketinggian di atas 1,8 meter. Pilihan B salah karena Menunggu 6 meter membiarkan pekerjaan ketinggian menengah tanpa pelindung jatuh. Pilihan C salah karena Ambang 10 meter jauh di atas praktik pengendalian jatuh yang umum diterapkan. Di lapangan: lakukan penilaian risiko sebelum bertindak, siapkan izin kerja dan APD yang sesuai, jaga komunikasi selama pekerjaan, dan dokumentasikan temuan serta tindak lanjutnya. Rujukan SPO web: belum ada SPO terkait di Perpustakaan SPO web; isi soal adalah prinsip umum/manual dan tidak mengklaim SPO MHKN. Catatan penerapan SPO: Warna helm & ambang harness 1,8 m/izin ketinggian tidak ada SPO K3-nya. B18 versi APD umum boleh aktif, B20 tetap draft."],
+  ["Mengapa pengujian arus bocor (Electrical Safety / Leakage Current Test) sesuai IEC 62353 sangat krusial pada alat elektromedik?", "Mencegah microshock/macroshock pada pasien yang terhubung ke elektroda medis", "Mempercepat pengisian baterai internal alat elektromedik", "Menaikkan konsumsi listrik alat agar kinerjanya meningkat", "Memenuhi formalitas akreditasi tanpa kaitan keselamatan pasien, sesuai kebiasaan yang berjalan di unit", 0, "Jawaban benar A. Arus bocor sekecil puluhan mikroampere dapat memicu fibrilasi ventrikel pada pasien dengan akses langsung ke jantung (applied part tipe CF). Pilihan B salah karena Uji arus bocor menilai keselamatan listrik, bukan kecepatan pengisian baterai. Pilihan C salah karena Konsumsi listrik yang meningkat bukan tujuan dan tidak menandakan alat aman. Pilihan D salah karena Arus bocor nyata dapat membahayakan pasien, jadi uji ini bukan sekadar formalitas. Di lapangan: amankan area dan beban kritis terlebih dahulu, catat indikasi serta nilai ukur, periksa penyebab sesuai kewenangan dan LOTO bila diperlukan, lalu eskalasikan dan dokumentasikan kejadian. Rujukan SPO web: belum ada SPO terkait di Perpustakaan SPO web; isi soal adalah prinsip umum/manual dan tidak mengklaim SPO MHKN. Catatan penerapan SPO: Prinsip IEC 62353 umum; SPO EST MHKN belum ada."],
+  ["Apa fungsi utama Infusion Pump dan Syringe Pump serta parameter utama yang diuji saat kalibrasi?", "Menghisap cairan tubuh; parameter utamanya tekanan vakum", "Mengalirkan cairan/obat presisi; diuji flow rate dan tekanan oklusi", "Mengukur suhu ruangan; parameter utamanya kelembapan udara", "Merekam aktivitas otak; parameter utamanya impedansi elektroda", 1, "Jawaban benar B. Ketepatan flow rate dan deteksi oklusi pada infusion/syringe pump memastikan dosis obat kritis tidak kurang atau berlebih. Pilihan A salah karena Menghisap cairan adalah fungsi suction, bukan infusion atau syringe pump. Pilihan C salah karena Suhu dan kelembapan ruangan diukur alat tata udara, bukan pump infus. Pilihan D salah karena Aktivitas otak direkam EEG, tidak berhubungan dengan pemberian cairan infus. Di lapangan: jangan memaksa peralatan kembali beroperasi sebelum penyebab gangguan jelas; periksa indikasi proteksi, kondisi beban, dan riwayat alarm, kemudian uji fungsi setelah perbaikan. Rujukan SPO web: belum ada SPO terkait di Perpustakaan SPO web; isi soal adalah prinsip umum/manual dan tidak mengklaim SPO MHKN. Catatan penerapan SPO: SPO biomedis per alat belum ada di Perpustakaan web; kunci = prinsip umum/manual pabrikan. Custom tetap draft sampai approve admin."],
+  ["Parameter vital apa saja yang umumnya diverifikasi saat PPM dan kalibrasi Patient Monitor?", "Berat casing, warna stiker, dan kondisi roda troli", "Kecepatan roda troli dan kekuatan handle monitor", "ECG, SpO2, NIBP, respirasi, dan temperatur pasien", "Kecerahan layar dan volume bunyi alarm monitor saja", 2, "Jawaban benar C. Seluruh parameter pemantauan klinis (ECG, SpO2, NIBP, Resp, Temp) beserta fungsi alarm visual & audio wajib akurat sebelum alat digunakan. Pilihan A salah karena Berat casing dan roda troli tidak memengaruhi kebenaran hasil pemantauan. Pilihan B salah karena Kondisi troli tidak menggantikan verifikasi ECG, SpO2, NIBP, respirasi, dan temperatur. Pilihan D salah karena Kecerahan dan volume alarm tidak membuktikan akurasi parameter vital pasien. Di lapangan: amankan area dan beban kritis terlebih dahulu, catat indikasi serta nilai ukur, periksa penyebab sesuai kewenangan dan LOTO bila diperlukan, lalu eskalasikan dan dokumentasikan kejadian. Rujukan SPO web: belum ada SPO terkait di Perpustakaan SPO web; isi soal adalah prinsip umum/manual dan tidak mengklaim SPO MHKN. Catatan penerapan SPO: SPO biomedis per alat belum ada di Perpustakaan web; kunci = prinsip umum/manual pabrikan. Custom tetap draft sampai approve admin."],
+  ["Langkah pertama troubleshooting ketika ruang ICU melaporkan grafik ECG pada Patient Monitor penuh noise / tidak terbaca adalah:", "Mematikan seluruh alarm ICU secara permanen agar ruangan tenang", "Mengganti monitor baru tanpa memeriksa aksesori pasien terlebih dahulu, dan cukup dicatat pada ceklis harian", "Langsung membongkar mainboard dan mengganti modul prosesor monitor", "Verifikasi keluhan, periksa kabel lead, elektroda, kontak kulit, dan grounding", 3, "Jawaban benar D. Sebagian besar gangguan sinyal ECG disebabkan kabel lead putus, elektroda kering, atau interferensi grounding — selalu cek dari aksesoris & suplai dulu. Pilihan A salah karena Mematikan alarm menghilangkan peringatan klinis dan tidak memperbaiki sinyal ECG. Pilihan B salah karena Mengganti monitor tanpa cek aksesori membuang biaya bila sumber noise ada di kabel lead. Pilihan C salah karena Membongkar mainboard adalah langkah akhir; penyebab tersering ada di aksesori dan kontak pasien. Di lapangan: jangan memaksa peralatan kembali beroperasi sebelum penyebab gangguan jelas; periksa indikasi proteksi, kondisi beban, dan riwayat alarm, kemudian uji fungsi setelah perbaikan. Rujukan SPO web: belum ada SPO terkait di Perpustakaan SPO web; isi soal adalah prinsip umum/manual dan tidak mengklaim SPO MHKN. Catatan penerapan SPO: SPO biomedis per alat belum ada di Perpustakaan web; kunci = prinsip umum/manual pabrikan. Custom tetap draft sampai approve admin."],
+  ["Mengapa Defibrillator di IGD/ICU wajib menjalani uji fungsi discharge energi dan pemeriksaan baterai secara berkala?", "Energi kejut akurat, sinkronisasi bekerja, dan alat siap dalam hitungan detik", "Supaya tampilan layar defibrillator terlihat lebih terang", "Mengurangi beban UPS ruangan tempat defibrillator disimpan", "Agar baterai cepat habis sehingga segera diganti dengan yang baru, selama tidak ada alarm yang berbunyi", 0, "Jawaban benar A. Defibrillator adalah alat life-saving kritikal; keterlambatan pengisian energi atau baterai lemah dapat berakibat fatal pada kondisi darurat. Pilihan B salah karena Kecerahan layar tidak menjamin energi kejut dan sinkronisasi bekerja benar. Pilihan C salah karena Beban UPS ruangan tidak berkaitan dengan kesiapan defibrillator saat henti jantung. Pilihan D salah karena Menghabiskan baterai bukan tujuan uji; baterai justru harus terbukti siap pakai. Di lapangan: amankan area dan beban kritis terlebih dahulu, catat indikasi serta nilai ukur, periksa penyebab sesuai kewenangan dan LOTO bila diperlukan, lalu eskalasikan dan dokumentasikan kejadian. Rujukan SPO web: belum ada SPO terkait di Perpustakaan SPO web; isi soal adalah prinsip umum/manual dan tidak mengklaim SPO MHKN. Catatan penerapan SPO: SPO biomedis per alat belum ada di Perpustakaan web; kunci = prinsip umum/manual pabrikan. Custom tetap draft sampai approve admin."],
+  ["Sebelum Ventilator ICU digunakan untuk pasien baru setelah perbaikan/PPM, prosedur wajib apa yang harus dijalankan?", "Langsung menyambungkan ventilator ke pasien tanpa tes awal", "Pre-use check kebocoran, kalibrasi sensor, alarm, dan test lung", "Hanya mengelap bodi luar ventilator dengan tisu basah", "Melepas baterai cadangan internal agar ventilator lebih ringan", 1, "Jawaban benar B. Pre-use check memastikan tidak ada kebocoran breathing circuit, akurasi tidal volume/FiO2 tepat, dan seluruh alarm keselamatan aktif. Pilihan A salah karena Menyambung tanpa tes berisiko kebocoran sirkuit dan alarm tidak bekerja pada pasien. Pilihan C salah karena Membersihkan bodi tidak membuktikan akurasi volume, FiO2, dan alarm ventilator. Pilihan D salah karena Melepas baterai menghilangkan cadangan daya saat listrik terputus. Di lapangan: keluarkan alat dari pelayanan bila keselamatan pasien tidak terjamin, tandai statusnya, sediakan pengganti, lakukan pre-use check lengkap, dan dokumentasikan hasil pengujian. Rujukan SPO web: belum ada SPO terkait di Perpustakaan SPO web; isi soal adalah prinsip umum/manual dan tidak mengklaim SPO MHKN. Catatan penerapan SPO: SPO biomedis per alat belum ada di Perpustakaan web; kunci = prinsip umum/manual pabrikan. Custom tetap draft sampai approve admin."],
+  ["Apa fungsi utama Sensor O2 (O2 Cell) pada Mesin Anestesi dan Ventilator?", "Mengukur tekanan darah pasien", "Mendinginkan kompresor udara", "Mengukur konsentrasi fraksi oksigen (FiO2) yang diberikan ke pasien secara real-time", "Menghasilkan gas oksigen dari udara biasa, sesuai kebiasaan yang berjalan di unit", 2, "Jawaban benar C. O2 cell bersifat consumable (umur pakai biasanya 1–2 tahun) dan wajib dikalibrasi/diganti berkala untuk mencegah pengiriman campuran gas hipoksik. Pilihan A salah karena Tekanan darah diukur modul NIBP/invasif, bukan sensor oksigen. Pilihan B salah karena Pendinginan kompresor bukan fungsi sensor konsentrasi oksigen. Pilihan D salah karena O2 cell hanya mengukur konsentrasi oksigen; ia tidak menghasilkan oksigen dari udara. Di lapangan: amankan pasien dan jalan napas bersama tim klinis, siapkan ventilasi atau oksigen cadangan, periksa sirkuit dan suplai gas, baru lakukan uji fungsi alat sesuai manual. Rujukan SPO web: belum ada SPO terkait di Perpustakaan SPO web; isi soal adalah prinsip umum/manual dan tidak mengklaim SPO MHKN. Catatan penerapan SPO: SPO biomedis per alat belum ada di Perpustakaan web; kunci = prinsip umum/manual pabrikan. Custom tetap draft sampai approve admin."],
+  ["Pada Electrosurgical Unit (ESU / Cauter), mengapa pemantauan Return Electrode Monitoring (REM / plat netral pasien) sangat penting?", "Agar suara beep cauter lebih pelan", "Untuk menghemat daya baterai ESU", "Supaya pisau bedah tidak perlu disterilkan, dan ditinjau kembali pada shift berikutnya", "Mencegah luka bakar akibat kontak plat netral yang tidak merata", 3, "Jawaban benar D. Sistem REM memutus output RF otomatis bila kontak return pad terlepas/buruk, mencegah risiko luka bakar serius di kamar operasi. Pilihan A salah karena Bunyi beep tidak berkaitan dengan pemantauan kontak elektroda netral. Pilihan B salah karena Suhu AC ruangan diatur sistem tata udara, bukan REM pada ESU. Pilihan C salah karena Suara operator tidak direkam oleh sistem pemantau elektroda netral. Di lapangan: keluarkan alat dari pelayanan bila keselamatan pasien tidak terjamin, tandai statusnya, sediakan pengganti, lakukan pre-use check lengkap, dan dokumentasikan hasil pengujian. Rujukan SPO web: belum ada SPO terkait di Perpustakaan SPO web; isi soal adalah prinsip umum/manual dan tidak mengklaim SPO MHKN. Catatan penerapan SPO: SPO biomedis per alat belum ada di Perpustakaan web; kunci = prinsip umum/manual pabrikan. Custom tetap draft sampai approve admin."],
+  ["Komponen apa pada mesin anestesi yang berfungsi mengubah agen anestesi cair menjadi uap dengan konsentrasi terukur?", "Vaporizer", "Flowmeter gas medis", "Humidifier sirkuit napas", "Scavenging system pembuangan gas", 0, "Jawaban benar A. Vaporizer (seperti Sevoflurane/Isoflurane) memerlukan verifikasi output konsentrasi berkala agar dosis pembiusan aman dan akurat. Pilihan B salah karena Flowmeter mengatur aliran gas, bukan mengubah agen cair menjadi uap terukur. Pilihan C salah karena Humidifier melembapkan gas napas dan tidak menguapkan agen anestesi. Pilihan D salah karena Scavenging membuang gas sisa anestesi, bukan menghasilkan uap agen. Di lapangan: amankan pasien dan jalan napas bersama tim klinis, siapkan ventilasi atau oksigen cadangan, periksa sirkuit dan suplai gas, baru lakukan uji fungsi alat sesuai manual. Rujukan SPO web: belum ada SPO terkait di Perpustakaan SPO web; isi soal adalah prinsip umum/manual dan tidak mengklaim SPO MHKN. Catatan penerapan SPO: SPO biomedis per alat belum ada di Perpustakaan web; kunci = prinsip umum/manual pabrikan. Custom tetap draft sampai approve admin."],
+  ["Apa standar keamanan utama ketika menangani kebocoran gas medis pada regulator/flowmeter di ruang pasien?", "Menggunakan pelumas oli mesin pada drat sambungan oksigen, sesuai kebiasaan yang berjalan di unit", "Tutup valve zona, jauhkan api/oli, ganti seal standar medis, dan uji kebocoran", "Menambal kebocoran sementara dengan lakban plastik biasa", "Membiarkan kebocoran selama suara desisnya masih kecil", 1, "Jawaban benar B. Oksigen bertekanan tinggi sangat mudah bereaksi eksplosif dengan oli/grease; perbaikan wajib menggunakan komponen bebas oli sesuai standar gas medis. Pilihan A salah karena Oli pada sambungan oksigen bertekanan dapat bereaksi eksplosif dan dilarang keras. Pilihan C salah karena Lakban tidak tahan tekanan gas medis dan menyembunyikan kebocoran yang berbahaya. Pilihan D salah karena Desis kecil tetap menandakan kebocoran yang dapat membesar dan menghabiskan suplai. Di lapangan: isolasi hanya bagian yang bermasalah sesuai prosedur, verifikasi dengan gauge atau pengamatan aliran, lakukan perbaikan terencana, dan uji kembali sebelum jaringan dinyatakan normal. Rujukan SPO web: SPO/MHG/FGA/003-00 & 004-00 Gas Medis. Catatan penerapan SPO: Kebocoran/alarm gas: tutup valve, jauhkan oli/api, cek alarm box/junction box, PIC FMS+Biomedis. Nilai tekanan tidak di SPO."],
+  ["Bagaimana menentukan interval pengujian/kalibrasi berkala alat kesehatan agar tetap laik pakai?", "Hanya dilakukan setelah alat mengalami kerusakan berat", "Sekali saja saat alat pertama kali dibeli dari vendor", "Sesuai pabrikan, risiko alat, dan ketentuan berlaku, umumnya dievaluasi tahunan", "Setiap lima tahun sekali untuk semua jenis alat tanpa kecuali, dan ditinjau kembali pada shift berikutnya", 2, "Jawaban benar C. Interval pengujian/kalibrasi ditentukan dari rekomendasi pabrikan, risiko klinis alat, riwayat kerusakan, dan ketentuan yang berlaku; praktik akreditasi umumnya mengevaluasi alat minimal satu kali setahun, lebih sering bila pabrikan atau risiko menuntut. Pilihan A salah karena Menunggu rusak berat berarti alat yang sudah tidak akurat tetap dipakai pada pasien selama bertahun-tahun. Pilihan B salah karena Uji saat pembelian tidak menjamin akurasi alat setelah bertahun-tahun dipakai dan mengalami keausan. Pilihan D salah karena Interval lima tahun untuk semua alat mengabaikan risiko alat life-support dan rekomendasi pabrikan. Di lapangan: cek jadwal PPM/kalibrasi di inventaris, prioritaskan alat risiko tinggi dan yang jatuh tempo, koordinasikan penarikan alat dengan unit pengguna, dan arsipkan sertifikat hasil uji. Rujukan SPO web: belum ada SPO terkait di Perpustakaan SPO web; isi soal adalah prinsip umum/manual dan tidak mengklaim SPO MHKN. Catatan penerapan SPO: Interval kalibrasi/PPM alkes & regulasinya tidak ada SPO biomedis di web. B40 prinsip risiko boleh aktif, B31 tetap draft."],
+  ["Dokumen apa saja yang wajib diterima & diverifikasi Tim Biomedis saat serah terima (commissioning) alat medis baru?", "Hanya brosur promosi alat yang berwarna-warni", "Hanya surat jalan pengiriman alat dari vendor", "Hanya kartu nama tenaga penjualan dari vendor alat, bila tidak ada keluhan dari unit pengguna", "Manual, sertifikat uji/kalibrasi, garansi, berita acara uji terima, dan bukti pelatihan", 3, "Jawaban benar D. Kelengkapan dokumen commissioning menjadi dasar legal operasional, inventarisasi inventaris, pelatihan perawat/dokter, dan klaim garansi. Pilihan A salah karena Brosur promosi tidak memuat sertifikat, garansi, dan bukti uji terima alat. Pilihan B salah karena Surat jalan hanya membuktikan pengiriman, bukan kelayakan dan pelatihan user. Pilihan C salah karena Kartu nama vendor tidak menjadi dasar legal operasional dan perawatan alat. Di lapangan: tandai alat yang belum terbukti laik pakai, komunikasikan dampaknya ke unit pengguna, lengkapi dokumen pendukung, dan pastikan jadwal tindak lanjut tercatat jelas. Rujukan SPO web: SPO/MHKN/FMS/108-00 Perbaikan Alat (BA serah terima). Catatan penerapan SPO: BA & dokumentasi didukung; commissioning/uji terima alkes khusus belum ada SPO biomedis."],
+  ["Apa arti label berwarna MERAH (\"Tidak Laik Pakai\") setelah pengujian/kalibrasi alat kesehatan?", "Alat ditarik dari pelayanan dan tidak dipakai sampai lulus uji ulang", "Alat cukup dibersihkan bodinya lalu kembali digunakan", "Alat dipindahkan ke ruangan lain yang lebih membutuhkan", "Alat tetap boleh digunakan untuk pasien dalam keadaan darurat, dan cukup dicatat pada ceklis harian", 0, "Jawaban benar A. Alat berstatus Tidak Laik Pakai melampaui batas toleransi keselamatan/akurasi sehingga dilarang keras digunakan pada pasien. Pilihan B salah karena Membersihkan bodi tidak mengembalikan akurasi dan keselamatan yang gagal uji. Pilihan C salah karena Memindahkan alat hanya memindahkan risiko ke ruangan dan pasien lain. Pilihan D salah karena Status tidak laik pakai berlaku juga saat darurat karena alat dapat membahayakan pasien. Di lapangan: periksa status label dan jadwal alat di inventaris, koordinasikan penarikan dengan unit pengguna, lakukan uji dengan standar terkalibrasi, lalu arsipkan sertifikat dan perbarui histori. Rujukan SPO web: SPO/MHG/FGA/028-00 hanya stiker PM, bukan label merah. Catatan penerapan SPO: Label merah tidak laik tidak diatur SPO web; prinsip umum, jangan klaim skema label MHKN."],
+  ["Mengapa setiap perpindahan (mutasi) alat medis antar ruangan harus dicatat dalam form Mutasi Alat & diperbarui di daftar inventaris?", "Agar ruangan lain tidak mengetahui keberadaan alat tersebut", "Lokasi terlacak untuk PPM, kalibrasi, recall, dan audit akreditasi", "Hanya untuk menambah pekerjaan administrasi tim biomedis", "Supaya alat tidak perlu dikalibrasi setelah berpindah ruangan", 1, "Jawaban benar B. Ketertelusuran lokasi inventaris medis sangat penting untuk kepastian pelaksanaan PPM tepat waktu dan respon cepat apabila ada Field Safety Notice (recall). Pilihan A salah karena Menyembunyikan lokasi alat justru menggagalkan PPM, recall, dan audit. Pilihan C salah karena Pencatatan mutasi adalah pengendalian ketertelusuran, bukan sekadar administrasi tambahan. Pilihan D salah karena Perpindahan ruangan tidak menghapus kewajiban kalibrasi alat. Di lapangan: tandai alat yang belum terbukti laik pakai, komunikasikan dampaknya ke unit pengguna, lengkapi dokumen pendukung, dan pastikan jadwal tindak lanjut tercatat jelas. Rujukan SPO web: belum ada SPO terkait di Perpustakaan SPO web; isi soal adalah prinsip umum/manual dan tidak mengklaim SPO MHKN. Catatan penerapan SPO: Mutasi alat antar-ruangan tidak ada SPO-nya; fungsi inventaris web ada."],
+  ["Setelah perbaikan alat medis selesai dilakukan oleh teknisi internal atau vendor, bukti dokumentasi apa yang wajib dilengkapi?", "Tidak perlu tanda tangan ruangan pengguna alat medis", "Hanya foto alat setelah selesai diperbaiki oleh teknisi, tanpa mengubah jadwal pemeliharaan rutin", "Berita acara servis, rincian spare part, hasil uji akhir, tanda tangan user, dan update histori", "Cukup pesan singkat kepada ruangan tanpa arsip dokumen", 2, "Jawaban benar C. Dokumentasi perbaikan lengkap menjaga histori teknis alat (equipment history) untuk evaluasi keandalan dan perencanaan penggantian alat. Pilihan A salah karena Tanpa tanda tangan user tidak ada bukti alat diterima kembali dalam kondisi berfungsi. Pilihan B salah karena Foto alat saja tidak memuat spare part, hasil uji akhir, dan persetujuan user. Pilihan D salah karena Pesan singkat tanpa arsip tidak dapat ditelusuri sebagai histori teknis alat. Di lapangan: periksa status label dan jadwal alat di inventaris, koordinasikan penarikan dengan unit pengguna, lakukan uji dengan standar terkalibrasi, lalu arsipkan sertifikat dan perbarui histori. Rujukan SPO web: SPO/MHKN/FMS/108-00 Perbaikan Alat. Catatan penerapan SPO: BA penyelesaian, tanda tangan user, logbook/riwayat wajib menurut SPO 108."],
+  ["Pada alat Centrifuge Laboratorium, apa pemeriksaan keselamatan mekanis terpenting selama PPM rutin?", "Mengganti warna cat penutup atas centrifuge laboratorium", "Melepas sakelar pengaman tutup agar lebih cepat dibuka", "Membersihkan rotor centrifuge menggunakan sikat kawat kasar, sesuai kebiasaan yang berjalan di unit", "Interlock tutup, keseimbangan dan retakan rotor, serta akurasi RPM", 3, "Jawaban benar D. Interlock tutup mencegah tutup terbuka saat rotor berputar ribuan RPM, sementara rotor retak atau tidak seimbang dapat pecah berbahaya. Pilihan A salah karena Warna cat tidak memengaruhi keselamatan rotor yang berputar ribuan RPM. Pilihan B salah karena Melepas interlock memungkinkan tutup dibuka saat rotor berputar dan sangat berbahaya. Pilihan C salah karena Sikat kawat dapat menggores rotor dan mempercepat korosi serta ketidakseimbangan. Di lapangan: bandingkan hasil dengan alat atau metode pembanding bila tersedia, catat gejala dan nilai ukur, lakukan perawatan sesuai manual, dan verifikasi ulang sebelum alat kembali dipakai. Rujukan SPO web: belum ada SPO terkait di Perpustakaan SPO web; isi soal adalah prinsip umum/manual dan tidak mengklaim SPO MHKN. Catatan penerapan SPO: SPO biomedis per alat belum ada di Perpustakaan web; kunci = prinsip umum/manual pabrikan. Custom tetap draft sampai approve admin."],
+  ["Pada alat USG (Ultrasonografi), tindakan perawatan harian apa yang salah dan dapat merusak kristal piezoelektrik probe/transduser?", "Menjatuhkan probe, menekuk tajam kabelnya, atau merendam konektor probe", "Menyimpan probe pada holder khusus saat tidak digunakan", "Menggunakan gel USG medis yang sesuai peruntukannya", "Membersihkan gel dengan tisu lembut dan disinfektan rekomendasi pabrikan", 0, "Jawaban benar A. Probe USG sangat sensitif terhadap benturan mekanis dan cairan kimia korosif; kerusakan kristal menyebabkan dropout/garis hitam pada citra diagnostik. Pilihan B salah karena Menyimpan probe di holder melindunginya dari benturan dan tekukan kabel. Pilihan C salah karena Gel USG medis yang sesuai memang dirancang aman untuk permukaan probe. Pilihan D salah karena Membersihkan gel dengan cara rekomendasi pabrikan adalah perawatan yang benar. Di lapangan: amankan sampel atau pasien yang terdampak, periksa aksesori dan kondisi fisik alat, uji fungsi dengan bahan atau phantom yang sesuai, lalu karantina dan laporkan bila hasil tidak memenuhi syarat. Rujukan SPO web: belum ada SPO terkait di Perpustakaan SPO web; isi soal adalah prinsip umum/manual dan tidak mengklaim SPO MHKN. Catatan penerapan SPO: SPO biomedis per alat belum ada di Perpustakaan web; kunci = prinsip umum/manual pabrikan. Custom tetap draft sampai approve admin."],
+  ["Mengapa alat Micropipette di Laboratorium memerlukan kalibrasi berkala meskipun tidak menggunakan listrik?", "Micropipette sebenarnya tidak pernah memerlukan kalibrasi berkala, bila tidak ada keluhan dari unit pengguna", "Keausan piston/seal menggeser volume mikroliter dan memengaruhi hasil lab", "Hanya karena badan micropipette terbuat dari bahan plastik", "Supaya micropipette menjadi lebih berat saat digunakan", 1, "Jawaban benar B. Deviasi volume kecil pada micropipette dapat menyebabkan kesalahan kadar reagen dan bias pada hasil diagnosis lab klinis. Pilihan A salah karena Tanpa kalibrasi, deviasi volume micropipette tidak akan pernah diketahui. Pilihan C salah karena Bahan plastik bukan alasan kalibrasi; yang diuji adalah ketepatan volume yang dikeluarkan. Pilihan D salah karena Berat micropipette tidak berkaitan dengan akurasi volume mikroliter. Di lapangan: jangan memaksa peralatan kembali beroperasi sebelum penyebab gangguan jelas; periksa indikasi proteksi, kondisi beban, dan riwayat alarm, kemudian uji fungsi setelah perbaikan. Rujukan SPO web: belum ada SPO terkait di Perpustakaan SPO web; isi soal adalah prinsip umum/manual dan tidak mengklaim SPO MHKN. Catatan penerapan SPO: SPO biomedis per alat belum ada di Perpustakaan web; kunci = prinsip umum/manual pabrikan. Custom tetap draft sampai approve admin."],
+  ["Apa yang harus dilakukan Tim Biomedis saat menerima pemberitahuan \"Field Safety Notice / Product Recall\" dari prinsipal alat medis?", "Menunggu jadwal akreditasi tahun berikutnya untuk menindaklanjuti", "Mengabaikan pemberitahuan karena alat masih dapat menyala", "Lacak nomor seri, karantina unit terdampak, dokumentasikan tindak lanjutnya", "Menghapus data nomor seri alat dari daftar inventaris rumah sakit, dan cukup dicatat pada ceklis harian", 2, "Jawaban benar C. Manajemen recall yang cepat (syarat standar akreditasi RS MFK) melindungi pasien dari potensi cacat produk atau malfungsi fatal. Pilihan A salah karena Menunggu akreditasi membiarkan alat cacat tetap dipakai berbulan-bulan. Pilihan B salah karena Alat yang menyala tetap dapat menyimpan cacat produk yang membahayakan pasien. Pilihan D salah karena Menghapus nomor seri menghilangkan kemampuan melacak unit yang terdampak recall. Di lapangan: amankan sampel atau pasien yang terdampak, periksa aksesori dan kondisi fisik alat, uji fungsi dengan bahan atau phantom yang sesuai, lalu karantina dan laporkan bila hasil tidak memenuhi syarat. Rujukan SPO web: SPO/MHKN/FMS/108-00 (label RUSAK, klasifikasi). Catatan penerapan SPO: Recall/condemnation/insiden alkes khusus belum ada SPO; penarikan alat rusak didukung SPO 108."],
+  ["Faktor utama apa yang menentukan prioritas interval PPM (misalnya 3 bulan, 6 bulan, atau 12 bulan) pada manajemen risiko alat kesehatan?", "Warna bodi alat medis yang digunakan di ruangan", "Luas ruangan tempat alat medis tersebut diletakkan, dan ditinjau kembali pada shift berikutnya", "Urutan pembelian alat yang paling lama saja", "Risiko klinis alat, frekuensi pemakaian, rekomendasi pabrikan, dan histori kerusakan", 3, "Jawaban benar D. Risk-based maintenance (seperti kriteria Fennigkoh-Smith) memprioritaskan alat berisiko tinggi (ventilator, defibrillator, anestesi, infus pump) agar selalu siap dan aman. Pilihan A salah karena Warna bodi tidak menentukan risiko klinis maupun kebutuhan perawatan alat. Pilihan B salah karena Luas ruangan saja tidak mencerminkan risiko dan frekuensi pemakaian alat. Pilihan C salah karena Usia pembelian saja tidak cukup tanpa risiko, rekomendasi pabrikan, dan histori kerusakan. Di lapangan: bandingkan hasil dengan alat atau metode pembanding bila tersedia, catat gejala dan nilai ukur, lakukan perawatan sesuai manual, dan verifikasi ulang sebelum alat kembali dipakai. Rujukan SPO web: belum ada SPO terkait di Perpustakaan SPO web; isi soal adalah prinsip umum/manual dan tidak mengklaim SPO MHKN. Catatan penerapan SPO: Prioritas PPM berbasis risiko = prinsip umum; SPO interval alkes belum ada."],
+  ["Berapa rentang kelembapan relatif (RH) ideal yang dijaga di Ruang Operasi (OT) rumah sakit untuk mencegah pertumbuhan mikroba dan listrik statis?", "15 – 25 %", "45 – 60 %", "75 – 90 %", "90 – 100 %", 1, "Jawaban benar B. RH ruang operasi umumnya dijaga pada kisaran menengah seperti 45–60% untuk menekan jamur/bakteri sekaligus menghindari udara terlalu kering pemicu listrik statis; rentang resmi yang dipakai mengikuti design dan SPO OT MHKN. Pilihan A salah karena 15–25% terlalu kering dan memicu listrik statis serta iritasi saluran napas. Pilihan C salah karena 75–90% terlalu lembap dan mendorong jamur serta kondensasi pada permukaan dingin. Pilihan D salah karena 90–100% mendekati jenuh dan sangat mendukung pertumbuhan mikroorganisme. Di lapangan: catat nilai ukur dan setpoint, periksa sensor, filter, valve, dan damper terkait, bandingkan dengan nilai design, lalu eskalasikan serta tulis hasilnya di ceklis dan operan shift. Rujukan SPO web: belum ada SPO terkait di Perpustakaan SPO web; isi soal adalah prinsip umum/manual dan tidak mengklaim SPO MHKN. Catatan penerapan SPO: Tidak ada SPO tata udara; angka lokal (CHWS/ACH/RH/tekanan OT) belum terverifikasi SPO. Soal prinsip umum boleh aktif tanpa klaim SPO MHKN."],
+  ["Apa penyebab paling umum terjadinya kenaikan temperatur kondensor (high condenser approach) pada unit Water-Cooled Chiller?", "Tube kondensor kotor/berkerak atau aliran air cooling tower menurun", "Lampu ruang chiller dalam kondisi menyala terus-menerus", "Setpoint suhu ruangan diatur terlalu rendah oleh operator, dan cukup dicatat pada ceklis harian", "Tekanan gas medis oksigen sentral sedang meningkat", 0, "Jawaban benar A. Scaling/fouling di tube kondensor menghambat perpindahan panas sehingga approach temperature naik dan efisiensi chiller turun drastis. Pilihan B salah karena Lampu ruang chiller tidak memengaruhi perpindahan panas kondensor secara berarti. Pilihan C salah karena Setpoint ruangan rendah menaikkan beban, tetapi approach naik terutama karena fouling atau aliran menurun. Pilihan D salah karena Tekanan oksigen sentral tidak berhubungan dengan sirkuit kondensor chiller. Di lapangan: verifikasi pembacaan dengan alat ukur pembanding bila ragu, telusuri penyebab dari suplai sampai terminal ruangan, lakukan tindakan sesuai kewenangan, dan pantau ulang sampai parameter kembali stabil. Rujukan SPO web: belum ada SPO terkait di Perpustakaan SPO web; isi soal adalah prinsip umum/manual dan tidak mengklaim SPO MHKN. Catatan penerapan SPO: Tidak ada SPO tata udara; angka lokal (CHWS/ACH/RH/tekanan OT) belum terverifikasi SPO. Soal prinsip umum boleh aktif tanpa klaim SPO MHKN."],
+  ["Untuk ruang isolasi pasien infeksi airborne (seperti TB/COVID-19), arah tekanan ruangan harus dijaga dalam kondisi apa?", "Tekanan positif tinggi terhadap koridor di sekitarnya, selama tidak ada alarm yang berbunyi", "Tekanan negatif terhadap koridor dengan exhaust melalui HEPA", "Tekanan netral tanpa exhaust fan yang bekerja", "Sirkulasi tertutup penuh tanpa udara segar dari luar", 1, "Jawaban benar B. Ruang isolasi airborne wajib bertekanan negatif agar udara terkontaminasi tidak bocor ke koridor dan dibuang aman melewati filtrasi HEPA. Pilihan A salah karena Tekanan positif mendorong udara terkontaminasi keluar ke koridor dan membahayakan area lain. Pilihan C salah karena Tekanan netral tanpa exhaust membiarkan kontaminan menyebar mengikuti arus udara bebas. Pilihan D salah karena Sirkulasi tertutup tanpa udara segar menumpuk kontaminan di dalam ruang isolasi. Di lapangan: catat nilai ukur dan setpoint, periksa sensor, filter, valve, dan damper terkait, bandingkan dengan nilai design, lalu eskalasikan serta tulis hasilnya di ceklis dan operan shift. Rujukan SPO web: belum ada SPO terkait di Perpustakaan SPO web; isi soal adalah prinsip umum/manual dan tidak mengklaim SPO MHKN. Catatan penerapan SPO: Tidak ada SPO tata udara; angka lokal (CHWS/ACH/RH/tekanan OT) belum terverifikasi SPO. Soal prinsip umum boleh aktif tanpa klaim SPO MHKN."],
+  ["Apa fungsi komponen Motorized 2-Way / 3-Way Control Valve pada pipa chilled water unit AHU?", "Menyaring debu berukuran 0,3 mikron dari udara suplai", "Membuang air kondensasi dari drain pan unit AHU", "Mengatur debit aliran air dingin proporsional sesuai setpoint suhu ruangan", "Menambah tekanan listrik menuju motor blower unit AHU, tanpa mengubah jadwal pemeliharaan rutin", 2, "Jawaban benar C. Motorized valve membuka/menutup proporsional berdasarkan sinyal sensor suhu agar temperatur supply air stabil sesuai kebutuhan beban. Pilihan A salah karena Penyaringan partikel 0,3 mikron adalah tugas HEPA filter, bukan valve air. Pilihan B salah karena Kondensat dibuang melalui drain pan dan pipa drain, bukan control valve. Pilihan D salah karena Control valve mengatur air dingin, bukan tekanan listrik motor blower. Di lapangan: verifikasi pembacaan dengan alat ukur pembanding bila ragu, telusuri penyebab dari suplai sampai terminal ruangan, lakukan tindakan sesuai kewenangan, dan pantau ulang sampai parameter kembali stabil. Rujukan SPO web: belum ada SPO terkait di Perpustakaan SPO web; isi soal adalah prinsip umum/manual dan tidak mengklaim SPO MHKN. Catatan penerapan SPO: Tidak ada SPO tata udara; angka lokal (CHWS/ACH/RH/tekanan OT) belum terverifikasi SPO. Soal prinsip umum boleh aktif tanpa klaim SPO MHKN."],
+  ["Mengapa pembersihan rutin drain pan dan pipa kondensat pada AHU/FCU sangat penting di rumah sakit?", "Agar putaran V-belt AHU menjadi dua kali lebih cepat, sesuai kebiasaan yang berjalan di unit", "Menaikkan debit udara suplai yang dihasilkan AHU", "Hanya menjaga cat bodi AHU agar tidak cepat pudar", "Mencegah genangan pemicu jamur, Legionella, bau, dan bocor plafon", 3, "Jawaban benar D. Air kondensat yang menggenang di drain pan menjadi media tumbuh mikroorganisme/biofilm dan berisiko meluap merusak plafon area klinis. Pilihan A salah karena Kecepatan V-belt ditentukan pulley dan motor, bukan kebersihan drain pan. Pilihan B salah karena Debit udara ditentukan fan dan filter; drain kotor tidak menaikkannya. Pilihan C salah karena Cat bodi bukan alasan utama; genangan kondensat adalah risiko infeksi dan kebocoran. Di lapangan: catat nilai ukur dan setpoint, periksa sensor, filter, valve, dan damper terkait, bandingkan dengan nilai design, lalu eskalasikan serta tulis hasilnya di ceklis dan operan shift. Rujukan SPO web: belum ada SPO terkait di Perpustakaan SPO web; isi soal adalah prinsip umum/manual dan tidak mengklaim SPO MHKN. Catatan penerapan SPO: Tidak ada SPO tata udara; angka lokal (CHWS/ACH/RH/tekanan OT) belum terverifikasi SPO. Soal prinsip umum boleh aktif tanpa klaim SPO MHKN."],
+  ["Thermography panel dilakukan saat beban hanya sekitar 40% dari beban puncak dan tidak ditemukan titik panas. Kesimpulan yang paling tepat adalah?", "Belum mewakili beban puncak; ulangi saat beban representatif", "Thermography harus diulang setiap hari sampai beban mencapai 100%", "Beban panel perlu dinaikkan paksa melebihi rating agar titik panas muncul", "Panel pasti aman untuk semua kondisi beban selama setahun ke depan", 0, "Jawaban benar A. Panas sambungan sebanding dengan arus beban; pada beban 40% sambungan longgar dapat belum terlihat panas, sehingga kesimpulan aman hanya berlaku untuk kondisi beban saat pengukuran. Pilihan B salah karena Pengulangan harian tidak efisien; yang dibutuhkan pengukuran pada beban representatif dan tindak lanjut temuan. Pilihan C salah karena Menaikkan beban melebihi rating membahayakan panel dan peralatan, bukan metode pengujian yang dibenarkan. Pilihan D salah karena Menyimpulkan aman setahun dari satu pengukuran beban rendah mengabaikan pemanasan saat beban puncak. Di lapangan: catat arus beban saat thermography, bandingkan dengan beban puncak historis, jadwalkan pengulangan pada jam beban tinggi, dan tetap tindak lanjuti temuan visual seperti oksidasi terminal. Ambang SPO/MHG/FGA/023-00: suhu panel ≤45 °C normal, 46–60 °C perlu perhatian, dan >60 °C berbahaya sehingga beban dihentikan bila perlu dan perbaikan segera dilakukan. Rujukan SPO web: SPO/MHG/FGA/023-00 Suhu Panel. Catatan penerapan SPO: Thermography/suhu panel rutin min 1x/tahun, utamakan beban puncak; tambah ambang <=45/46-60/>60 C di pembahasan."],
+  ["Saat uji genset berkala, genset menyala tetapi tegangan keluaran tidak stabil dan frekuensi berayun. Tindakan teknisi yang paling tepat adalah?", "Langsung menghubungkan genset ke beban kritis agar tegangan terpaksa stabil", "Mencatat gejala, memeriksa governor/AVR, bahan bakar, dan beban uji, lalu eskalasi bila di luar batas manual", "Menaikkan putaran mesin jauh di atas nominal sampai frekuensi terlihat normal, bila tidak ada keluhan dari unit pengguna", "Mengabaikan ayunan karena genset toh hanya dipakai saat PLN padam", 1, "Jawaban benar B. Tegangan dan frekuensi yang berayun menandakan masalah governor, AVR, suplai bahan bakar, atau beban uji; genset seperti itu belum layak menyuplai beban kritis sebelum penyebabnya ditemukan. Pilihan A salah karena Menghubungkan sumber tidak stabil ke beban kritis dapat merusak peralatan medis dan memicu trip beruntun. Pilihan C salah karena Menaikkan putaran di atas nominal menaikkan frekuensi dan tegangan secara tidak terkendali dan berbahaya. Pilihan D salah karena Genset darurat justru harus siap saat PLN padam; gejala saat uji adalah peringatan yang wajib ditindaklanjuti. Di lapangan: hentikan pembebanan ke beban kritis, catat tegangan/frekuensi dan kondisi beban uji, periksa bahan bakar, filter, governor, dan AVR sesuai manual, lalu buat laporan dan jadwal perbaikan. Rujukan SPO web: SPO/MHKN/FMS/093-00 Genset (aki/charger); 099/014 Panel Kontrol. Catatan penerapan SPO: Aki & pengisian diperiksa; rentang 26-27,6 VDC & governor/AVR tidak ditulis di SPO."],
+  ["Apa risiko utama jika ketidakseimbangan beban fasa (R, S, T) pada panel distribusi terlalu tinggi?", "Faktor daya otomatis menjadi sempurna di angka 1,00", "Breaker tidak akan trip saat terjadi beban lebih", "Arus netral melonjak, transformator cepat panas, dan efisiensi menurun", "Tegangan baterai genset otomatis naik menjadi 240 V, dan cukup dicatat pada ceklis harian", 2, "Jawaban benar C. Beban 3 fasa tidak seimbang memicu arus tinggi di penghantar netral, pemanasan berlebih pada trafo/kabel, dan penurunan kualitas tegangan. Pilihan A salah karena Faktor daya tidak otomatis sempurna hanya karena beban fasa tidak seimbang. Pilihan B salah karena Breaker tetap trip pada beban lebih; ketidakseimbangan justru mempercepat pemanasan. Pilihan D salah karena Ketidakseimbangan fasa tidak mengubah tegangan baterai genset menjadi 240 V. Di lapangan: jangan memaksa peralatan kembali beroperasi sebelum penyebab gangguan jelas; periksa indikasi proteksi, kondisi beban, dan riwayat alarm, kemudian uji fungsi setelah perbaikan. Rujukan SPO web: SPO/MHG/FGA/002-00 LVMDP (arus merata); 026-00 winding resistance. Catatan penerapan SPO: Keseimbangan fasa diperiksa triwulanan di SPO LVMDP; risiko netral = prinsip umum."],
+  ["Mengapa ruangan baterai UPS sentral harus memiliki suhu terkendali sekitar 20–25 °C?", "Agar layar LCD UPS terlihat lebih cerah dan jelas", "Supaya frekuensi listrik naik menjadi 60 Hz", "Baterai tidak dapat mengalirkan arus di atas 18 °C", "Suhu tinggi mempercepat degradasi dan memangkas umur baterai VRLA", 3, "Jawaban benar D. Setiap kenaikan suhu operasi di atas 25 °C (sekitar +8 hingga 10 °C) dapat memangkas masa pakai (design life) baterai VRLA hingga setengahnya. Pilihan A salah karena Kecerahan LCD bukan alasan pengendalian suhu ruang baterai UPS. Pilihan B salah karena Frekuensi keluaran diatur inverter UPS, bukan suhu ruangan baterai. Pilihan C salah karena Baterai tetap mengalirkan arus di atas 18 °C; yang berubah adalah umur pakainya. Di lapangan: amankan area dan beban kritis terlebih dahulu, catat indikasi serta nilai ukur, periksa penyebab sesuai kewenangan dan LOTO bila diperlukan, lalu eskalasikan dan dokumentasikan kejadian. Catatan SPO: suhu ruang baterai 20–25 °C tidak tertulis di SPO web; SPO hanya mengatur ventilasi dan umur baterai. Umur baterai UPS bertentangan antar-SPO (maksimal 2 tahun vs ganti umur 5 tahun) dan belum diputuskan Selamet Efendi, jadi angka umur itu tidak dijadikan kunci soal ini. Rujukan SPO web: SPO/MHKN/FMS/096-00 (ventilasi baterai); 010/013 MHG. Catatan penerapan SPO: Suhu ruang baterai 20-25 C tidak tertulis; SPO hanya ventilasi & umur baterai (2 vs 5 tahun bertentangan antar-SPO)."],
+  ["Apa fungsi Capacitor Bank yang terpasang pada panel utama LVMDP rumah sakit?", "Memperbaiki faktor daya (cos phi) dan menghindari denda daya reaktif (kVARh) dari PLN", "Menyimpan bahan bakar cadangan untuk genset", "Mengubah listrik AC menjadi DC untuk lampu penerangan, bila tidak ada keluhan dari unit pengguna", "Menahan sambaran petir langsung pada atap gedung", 0, "Jawaban benar A. Capacitor bank menyuplai daya reaktif kapasitif untuk mengompensasi beban induktif (motor/chiller) sehingga faktor daya tetap ideal (≥ 0,85–0,95). Pilihan B salah karena Bahan bakar genset disimpan di tangki solar, bukan capacitor bank. Pilihan C salah karena Pengubahan AC ke DC adalah fungsi rectifier, bukan capacitor bank. Pilihan D salah karena Perlindungan petir langsung adalah tugas penangkal petir dan grounding gedung. Di lapangan: jangan memaksa peralatan kembali beroperasi sebelum penyebab gangguan jelas; periksa indikasi proteksi, kondisi beban, dan riwayat alarm, kemudian uji fungsi setelah perbaikan. Rujukan SPO web: belum ada SPO terkait di Perpustakaan SPO web; isi soal adalah prinsip umum/manual dan tidak mengklaim SPO MHKN. Catatan penerapan SPO: Capacitor bank/cos phi tidak ada SPO-nya; soal prinsip umum, jangan klaim SPO."],
+  ["Jockey pump hydrant start-stop sangat sering padahal tidak ada pemakaian air pemadam. Indikasi dan pemeriksaan awal yang paling tepat adalah?", "Normal, jockey pump memang dirancang start-stop setiap beberapa detik", "Kebocoran jaringan atau pressure switch bermasalah; periksa tren tekanan", "Pompa utama harus diganti karena jockey pump terlalu sering bekerja", "Tekanan jaringan perlu dinaikkan setinggi mungkin agar jockey pump berhenti", 1, "Jawaban benar B. Jockey pump hanya menambal penurunan tekanan kecil; start-stop sangat sering menandakan kebocoran jaringan, katup tidak rapat, atau pressure switch/setting bermasalah yang harus ditelusuri. Pilihan A salah karena Start-stop beberapa detik sekali bukan operasi normal dan mempercepat kerusakan motor serta kontaktor. Pilihan C salah karena Mengganti pompa utama tidak menyelesaikan kebocoran atau pressure switch yang menjadi penyebab cycling. Pilihan D salah karena Menaikkan tekanan berlebihan membebani pipa dan fitting serta dapat memperparah kebocoran. Di lapangan: catat frekuensi start dan rentang tekanan cut-in/cut-out, periksa kebocoran pipa, valve, dan hydrant box, verifikasi pressure switch, lalu laporkan temuan untuk perbaikan terencana. Rujukan SPO web: SPO/MHG/FGA/006-00; SPO/MHKN/FMS/095/102/105-00. Catatan penerapan SPO: Urutan & cycling jockey sejalan SPO hydrant; angka setting hanya jockey stop 8-10 bar (MHG 006)."],
+  ["Alarm tekanan rendah oksigen berbunyi di panel gas medis zona perawatan. Urutan tindakan awal yang paling aman adalah?", "Lepas selang oksigen pasien untuk menguji aliran langsung di outlet", "Matikan alarm agar tidak mengganggu, lalu lanjutkan pekerjaan lain", "Beri tahu unit, periksa panel zona dan suplai, siapkan tabung cadangan, eskalasi", "Naikkan tekanan regulator zona semaksimal mungkin tanpa memeriksa penyebabnya", 2, "Jawaban benar C. Alarm tekanan rendah dapat mengancam terapi oksigen pasien, sehingga unit pengguna harus diberi tahu, sumber masalah diperiksa dari panel zona ke suplai sentral, dan cadangan tabung disiapkan sambil eskalasi. Pilihan A salah karena Melepas selang pasien mengganggu terapi dan bukan cara uji yang aman; gunakan gauge dan outlet uji. Pilihan B salah karena Mematikan alarm tanpa tindakan menghilangkan peringatan dini dan membiarkan pasien berisiko kekurangan oksigen. Pilihan D salah karena Menaikkan regulator tanpa diagnosis dapat menutupi kebocoran dan memberi tekanan berlebih ke jaringan zona. Di lapangan: konfirmasi pembacaan gauge, cek valve zona, regulator, dan level/tekanan suplai sentral, siapkan tabung oksigen cadangan di area terdampak, catat waktu alarm, dan laporkan ke PIC/atasan. Rujukan SPO web: SPO/MHG/FGA/003-00 & 004-00 Gas Medis. Catatan penerapan SPO: Kebocoran/alarm gas: tutup valve, jauhkan oli/api, cek alarm box/junction box, PIC FMS+Biomedis. Nilai tekanan tidak di SPO."],
+  ["Apa fungsi utama sistem Reverse Osmosis (RO) pada instalasi pengolahan air khusus (seperti Hemodialisa/CSSD) di rumah sakit?", "Menambahkan klorin dosis tinggi ke air minum pasien, tanpa mengubah jadwal pemeliharaan rutin", "Meningkatkan kesadahan air agar pipa cepat berkerak", "Memanaskan air hingga 120 °C secara langsung", "Menyaring ion, endotoksin, dan mikroorganisme untuk menghasilkan air murni medis", 3, "Jawaban benar D. Sistem RO menghasilkan air permeat dengan konduktivitas sangat rendah dan bebas kontaminan mikroba/kimia sesuai standar layanan medis kritis. Pilihan A salah karena Klorin dosis tinggi justru merusak membran RO dan tidak ditambahkan ke hasil permeat. Pilihan B salah karena RO menurunkan kesadahan; menaikkannya berlawanan dengan tujuan air murni medis. Pilihan C salah karena RO bekerja dengan tekanan membran pada suhu biasa, bukan pemanasan 120 °C. Di lapangan: beri tahu unit pengguna yang terdampak, periksa tekanan atau level pada titik ukur, telusuri valve, pompa, dan jaringan terkait, siapkan cadangan bila layanan kritis, lalu catat dan eskalasikan. Rujukan SPO web: SPO/MHG/FGA/022-00 Air RO. Catatan penerapan SPO: Fungsi RO & perawatan sejalan; klorin merusak membran tidak ditulis eksplisit, batas TDS/klorin tidak ada."],
+  ["Mengapa pemeriksaan level air pada Ground Water Tank (GWT) wajib dilakukan setiap hari?", "Memastikan cadangan air bersih dan fire reserve tersedia sesuai kapasitas design", "Hanya memeriksa warna cat dinding ruang pompa air, sesuai kebiasaan yang berjalan di unit", "Agar meteran listrik PLN berputar lebih lambat", "Supaya tekanan oksigen sentral ikut meningkat", 0, "Jawaban benar A. Ketersediaan cadangan air di GWT sangat vital bagi operasional klinis, sanitasi, chiller, dan cadangan wajib pemadaman kebakaran rumah sakit. Pilihan B salah karena Warna cat ruang pompa tidak menunjukkan kecukupan cadangan air rumah sakit. Pilihan C salah karena Level GWT tidak menentukan kecepatan putaran meteran listrik PLN. Pilihan D salah karena Tekanan oksigen sentral tidak dipengaruhi level air pada GWT. Di lapangan: isolasi hanya bagian yang bermasalah sesuai prosedur, verifikasi dengan gauge atau pengamatan aliran, lakukan perbaikan terencana, dan uji kembali sebelum jaringan dinyatakan normal. Rujukan SPO web: SPO/MHKN/FMS/101-00 (cek pompa 1x/shift). Catatan penerapan SPO: Level GWT harian sejalan ceklis GWT_PUMP web, tetapi volume/fire reserve/lama cadangan tidak ada di SPO."],
+  ["Apa warna identifikasi standar internasional/nasional pada pipa dan outlet Vakum Medis (Medical Vacuum/Suction)?", "Putih", "Kuning", "Biru Tua", "Merah Muda", 1, "Jawaban benar B. Vakum medis diidentifikasi dengan warna kuning pada rujukan yang dipakai soal ini; warna gas lain harus mengikuti standar identifikasi yang diadopsi MHKN agar tidak tertukar antar-standar. Pilihan A salah karena Putih adalah identifikasi gas lain pada banyak skema, bukan vakum medis. Pilihan C salah karena Biru tua umumnya mengarah ke gas lain seperti N2O, bukan vakum. Pilihan D salah karena Merah muda bukan warna identifikasi vakum medis pada skema yang dipakai. Di lapangan: beri tahu unit pengguna yang terdampak, periksa tekanan atau level pada titik ukur, telusuri valve, pompa, dan jaringan terkait, siapkan cadangan bila layanan kritis, lalu catat dan eskalasikan. Rujukan SPO web: SPO 003/004 tidak menulis warna vacuum. Catatan penerapan SPO: Warna vakum medis tidak tertulis; yang tertulis hanya O2 tabung putih & CO2 hitam. Jangan aktifkan sebelum skema warna MHKN dipastikan."],
+  ["Setelah LOTO panel pompa, teknisi menemukan pipa masih bertekanan dan impeller masih dapat berputar karena aliran balik. Tindakan yang benar sebelum membuka pompa adalah?", "Langsung membuka baut pompa perlahan sambil menahan semprotan air dengan kain", "Isolasi valve, buang tekanan sisa, cegah putaran balik, verifikasi nol energi", "Cukup menambah satu label LOTO lagi di panel listrik pompa", "Meminta rekan menahan impeller dengan tangan selama pompa dibuka", 1, "Jawaban benar B. LOTO listrik saja belum cukup bila masih ada energi tersimpan berupa tekanan dan putaran balik; semua sumber energi harus diisolasi, dibuang, dan diverifikasi nol sebelum peralatan dibuka. Pilihan A salah karena Membuka pompa bertekanan dapat menyemprotkan air panas/kimia dan melukai teknisi di depannya. Pilihan C salah karena Label tambahan tidak menghilangkan tekanan sisa maupun putaran balik yang menjadi bahaya nyata. Pilihan D salah karena Menahan impeller dengan tangan menempatkan tangan pada bagian berputar dan berisiko cedera serius. Di lapangan: tutup dan kunci valve isolasi, buka drain/bleed sampai tekanan nol terbukti di gauge, pasang penghalang putaran balik bila ada, lalu verifikasi ulang sebelum membuka sambungan. Rujukan SPO web: SPO/MHG/FGA/002-00 (LOTO panel); SPO/MHKN/FMS/094-00 Lift. Catatan penerapan SPO: LOTO disebut di SPO LVMDP; izin kerja/LOTO umum & ruang mesin lift belum ada SPO K3 khusus."],
+  ["Dalam sistem kode darurat rumah sakit, kode warna \"Code Red\" menandakan kejadian apa?", "Ancaman bom atau keamanan gedung", "Tumpahan bahan kimia B3 ringan", "Kebakaran atau asap di area rumah sakit", "Henti jantung pasien", 2, "Jawaban benar C. Pada daftar kode darurat yang dipakai soal ini, Code Red menandakan kebakaran atau asap; tim FMS merespons pengamanan utilitas, hydrant, dan panel listrik. Daftar kode resmi yang berlaku mengikuti ketentuan MHKN. Pilihan A salah karena Ancaman bom/keamanan memakai kode keamanan tersendiri di daftar kode RS. Pilihan B salah karena Tumpahan B3 ditangani prosedur bahan berbahaya, bukan kode kebakaran. Pilihan D salah karena Henti jantung adalah kode darurat klinis tersendiri, bukan Code Red kebakaran. Di lapangan: hentikan pekerjaan yang tidak aman, amankan area dan orang di sekitarnya, komunikasikan risiko ke atasan serta unit terdampak, lalu lanjutkan hanya setelah pengendalian risiko terpenuhi. Rujukan SPO web: belum ada SPO terkait di Perpustakaan SPO web; isi soal adalah prinsip umum/manual dan tidak mengklaim SPO MHKN. Catatan penerapan SPO: Daftar kode darurat/Code Red tidak ada di Perpustakaan SPO web."],
+  ["Saat pekerjaan renovasi/sipil dilakukan di dekat area perawatan pasien, dokumen penilaian risiko infeksi apa yang wajib dibuat sebelum kerja dimulai?", "Surat izin parkir kendaraan proyek di area rumah sakit", "Daftar harga cat tembok terbaru untuk pekerjaan sipil", "Surat pemberitahuan ke unit tanpa penilaian risiko infeksi", "ICRA untuk pengendalian debu dan partisi area kerja renovasi", 3, "Jawaban benar D. ICRA wajib disetujui bersama tim PPI sebelum pekerjaan konstruksi/perbaikan sipil guna mencegah penyebaran spora jamur (seperti Aspergillus) ke pasien. Pilihan A salah karena Izin parkir tidak menilai risiko penyebaran debu dan spora ke pasien. Pilihan B salah karena Harga cat tidak mengendalikan paparan infeksi selama renovasi. Pilihan C salah karena Pemberitahuan tanpa penilaian risiko tidak menetapkan partisi dan pengendalian debu. Di lapangan: lakukan penilaian risiko sebelum bertindak, siapkan izin kerja dan APD yang sesuai, jaga komunikasi selama pekerjaan, dan dokumentasikan temuan serta tindak lanjutnya. Rujukan SPO web: belum ada SPO terkait di Perpustakaan SPO web; isi soal adalah prinsip umum/manual dan tidak mengklaim SPO MHKN. Catatan penerapan SPO: ICRA renovasi tidak ada SPO-nya; prinsip umum."],
+  ["Listrik padam dan lift penumpang berhenti di antara lantai dengan penumpang di dalam. Tindakan awal petugas FMS yang benar adalah?", "Tenangkan penumpang via interkom, cek genset/ARD, hubungi PIC/vendor, evakuasi terlatih", "Meminta penumpang memanjat keluar lewat celah pintu yang dibuka sedikit", "Meninggalkan lift dan menunggu listrik PLN menyala kembali tanpa komunikasi", "Membuka paksa pintu lift dari luar dengan linggis agar penumpang segera keluar, tanpa mengubah jadwal pemeliharaan rutin", 0, "Jawaban benar A. Prioritasnya keselamatan penumpang: komunikasi menenangkan lewat interkom, kepastian suplai darurat/ARD, dan evakuasi terkendali oleh teknisi terlatih; membuka paksa pintu berisiko penumpang terjatuh ke shaft. Pilihan B salah karena Memanjat lewat celah pintu sangat berbahaya karena kabin dapat bergerak dan celah menuju shaft terbuka. Pilihan C salah karena Tanpa komunikasi penumpang dapat panik dan mencoba keluar sendiri, yang jauh lebih berbahaya. Pilihan D salah karena Membuka paksa pintu saat kabin di antara lantai dapat membuat penumpang terjatuh atau terjepit. Di lapangan: hubungi penumpang berkala lewat interkom, catat posisi kabin dan jumlah penumpang, amankan area pintu lantai terkait, hubungi PIC/vendor lift, dan dokumentasikan kejadian. Rujukan SPO web: SPO/MHKN/FMS/094-00 Pemeliharaan Lift. Catatan penerapan SPO: SPO lift hanya vendor berkala & logbook; penyelamatan penumpang, ARD, kewenangan internal vs vendor tidak diatur."],
+  ["Alarm suhu ruang server berulang tiga kali dalam satu shift tetapi selalu kembali normal sendiri. Catatan operan yang paling berguna bagi shift berikutnya adalah?", "Cukup menulis 'ruang server aman' karena alarm sudah normal kembali, dan cukup dicatat pada ceklis harian", "Jam kejadian, nilai suhu puncak, durasi, tindakan yang dilakukan, dugaan penyebab, dan hal yang harus dipantau shift berikutnya", "Hanya nama teknisi yang bertugas saat alarm pertama berbunyi", "Menghapus riwayat alarm agar shift berikutnya tidak bingung", 1, "Jawaban benar B. Alarm berulang yang pulih sendiri adalah gejala awal gangguan; tren jam, nilai puncak, dan tindakan sebelumnya membantu shift berikutnya mengenali pola dan mencegah gangguan total. Pilihan A salah karena Menulis 'aman' menyembunyikan pola gangguan berulang yang justru perlu dipantau ketat. Pilihan C salah karena Nama petugas saja tidak memberi informasi teknis untuk tindak lanjut gangguan berikutnya. Pilihan D salah karena Menghapus riwayat alarm menghilangkan bukti tren dan menyulitkan analisis akar masalah. Di lapangan: salin data tren dari BMS/log alarm ke catatan operan, tandai ambang eskalasi bila suhu melewati batas, dan pastikan shift berikutnya memahami pemantauan yang diminta. Rujukan SPO web: SPO/MHG-KN/FGA/027-00 & MHG 027 Pelaporan; 108-00 Perbaikan Alat. Catatan penerapan SPO: Pelaporan <=5/<=15 mnt & dokumentasi mendukung operan; format operan shift tidak dirinci."],
+  ["Apa perbedaan utama antara applied part tipe BF dan tipe CF menurut standar IEC 60601-1?", "Tipe BF memiliki baterai dua kali lebih besar dari CF", "Tidak ada perbedaan batas arus bocor di antara keduanya, selama tidak ada alarm yang berbunyi", "Tipe CF berbatas arus bocor pasien jauh lebih ketat karena kontak langsung jantung", "Tipe CF hanya dipakai untuk alat medis non-listrik", 2, "Jawaban benar C. Applied part tipe CF dirancang untuk kontak langsung dengan jantung (microshock protection), sehingga batas arus bocornya paling ketat (≤ 10 µA normal condition). Pilihan A salah karena Ukuran baterai tidak menentukan klasifikasi BF atau CF. Pilihan B salah karena Batas arus bocor CF memang jauh lebih ketat daripada BF karena kontak jantung. Pilihan D salah karena Tipe CF adalah klasifikasi applied part alat elektromedik, bukan alat non-listrik. Di lapangan: amankan area dan beban kritis terlebih dahulu, catat indikasi serta nilai ukur, periksa penyebab sesuai kewenangan dan LOTO bila diperlukan, lalu eskalasikan dan dokumentasikan kejadian. Rujukan SPO web: belum ada SPO terkait di Perpustakaan SPO web; isi soal adalah prinsip umum/manual dan tidak mengklaim SPO MHKN. Catatan penerapan SPO: Prinsip IEC 60601-1 umum; SPO belum ada."],
+  ["Saat menguji akurasi laju aliran (flow rate) Infusion Pump atau Syringe Pump dengan IDA (Infusion Device Analyzer), berapa toleransi akurasi tipikal yang umum diterima pabrikan?", "± 25%", "± 50%", "Bebas selama cairan menetes, tanpa mengubah jadwal pemeliharaan rutin", "± 2% hingga ± 5% (sesuai spesifikasi masing-masing alat)", 3, "Jawaban benar D. Infusion/syringe pump memerlukan presisi dosis tinggi; umumnya syringe pump memiliki toleransi sekitar ±2–3% dan volumetric infusion pump sekitar ±5%. Pilihan A salah karena Toleransi ±25% terlalu longgar untuk dosis obat kritis melalui pump infus. Pilihan B salah karena Toleransi ±50% berarti dosis dapat meleset separuhnya dan sangat berbahaya. Pilihan C salah karena Cairan yang menetes belum membuktikan laju aliran sesuai setelan terapi. Di lapangan: jangan memaksa peralatan kembali beroperasi sebelum penyebab gangguan jelas; periksa indikasi proteksi, kondisi beban, dan riwayat alarm, kemudian uji fungsi setelah perbaikan. Rujukan SPO web: belum ada SPO terkait di Perpustakaan SPO web; isi soal adalah prinsip umum/manual dan tidak mengklaim SPO MHKN. Catatan penerapan SPO: SPO biomedis per alat belum ada di Perpustakaan web; kunci = prinsip umum/manual pabrikan. Custom tetap draft sampai approve admin."],
+  ["Apa penyebab paling sering pembacaan SpO2 pada Patient Monitor gagal muncul atau tidak stabil padahal modul masih normal?", "Kabel sensor rusak, perfusi rendah, gerakan pasien, atau cahaya ambient kuat", "Kertas printer ECG pada monitor sudah habis", "Manset NIBP tidak terpasang pada kaki pasien", "Volume bunyi alarm monitor diatur terlalu kecil, sesuai kebiasaan yang berjalan di unit", 0, "Jawaban benar A. Sensor SpO2 optik sangat sensitif terhadap kerusakan kabel/LED probe, perfusi rendah, artefak gerak, dan paparan cahaya luar berlebih. Pilihan B salah karena Kertas printer ECG tidak memengaruhi pembacaan sensor SpO2 di jari pasien. Pilihan C salah karena Manset NIBP di kaki bukan syarat munculnya gelombang SpO2. Pilihan D salah karena Volume alarm tidak menentukan kualitas sinyal optik sensor SpO2. Di lapangan: amankan area dan beban kritis terlebih dahulu, catat indikasi serta nilai ukur, periksa penyebab sesuai kewenangan dan LOTO bila diperlukan, lalu eskalasikan dan dokumentasikan kejadian. Rujukan SPO web: belum ada SPO terkait di Perpustakaan SPO web; isi soal adalah prinsip umum/manual dan tidak mengklaim SPO MHKN. Catatan penerapan SPO: SPO biomedis per alat belum ada di Perpustakaan web; kunci = prinsip umum/manual pabrikan. Custom tetap draft sampai approve admin."],
+  ["Mengapa pengujian kebocoran udara (leak test) pada sistem NIBP Patient Monitor wajib dilakukan saat PPM?", "Supaya elektroda ECG menempel lebih kuat di kulit", "Kebocoran selang/konektor/manset membuat hasil tekanan darah meleset atau timeout", "Agar bunyi beep monitor terdengar lebih keras", "Untuk meningkatkan resolusi layar patient monitor, dan ditinjau kembali pada shift berikutnya", 1, "Jawaban benar B. Kebocoran pneumatik mengganggu kurva osilometri saat deflasi manset sehingga nilai sistolik/diastolik menjadi tidak akurat. Pilihan A salah karena Daya lekat elektroda ECG tidak berhubungan dengan uji kebocoran NIBP. Pilihan C salah karena Kekerasan bunyi beep tidak membuktikan sistem pneumatik NIBP rapat. Pilihan D salah karena Resolusi layar tidak memperbaiki kebocoran selang atau manset NIBP. Di lapangan: jangan memaksa peralatan kembali beroperasi sebelum penyebab gangguan jelas; periksa indikasi proteksi, kondisi beban, dan riwayat alarm, kemudian uji fungsi setelah perbaikan. Rujukan SPO web: belum ada SPO terkait di Perpustakaan SPO web; isi soal adalah prinsip umum/manual dan tidak mengklaim SPO MHKN. Catatan penerapan SPO: SPO biomedis per alat belum ada di Perpustakaan web; kunci = prinsip umum/manual pabrikan. Custom tetap draft sampai approve admin."],
+  ["Kapan pemeriksaan baterai internal pada Patient Monitor dan Syringe Pump harus dilakukan oleh teknisi Biomedis?", "Tidak perlu diperiksa karena baterai bertahan seumur hidup", "Hanya saat pemasangan pertama kali dari pabrik alat", "Rutin saat PPM: kapasitas backup, charging, dan usia baterai", "Hanya setelah alat mati total di depan pasien", 2, "Jawaban benar C. Alat pemantau dan terapi infus sering digunakan saat transport pasien atau gangguan listrik, sehingga kesehatan baterai wajib dipastikan berkala. Pilihan A salah karena Baterai menua dan kapasitasnya menurun meski alat jarang dipakai. Pilihan B salah karena Pemeriksaan awal tidak menjamin baterai tetap sehat bertahun-tahun kemudian. Pilihan D salah karena Menunggu alat mati di depan pasien berarti kegagalan baterai ditemukan terlambat. Di lapangan: amankan area dan beban kritis terlebih dahulu, catat indikasi serta nilai ukur, periksa penyebab sesuai kewenangan dan LOTO bila diperlukan, lalu eskalasikan dan dokumentasikan kejadian. Rujukan SPO web: belum ada SPO terkait di Perpustakaan SPO web; isi soal adalah prinsip umum/manual dan tidak mengklaim SPO MHKN. Catatan penerapan SPO: SPO biomedis per alat belum ada di Perpustakaan web; kunci = prinsip umum/manual pabrikan. Custom tetap draft sampai approve admin."],
+  ["Apa fungsi utama Flow Sensor pada sirkuit pernapasan Ventilator ICU?", "Mengisi ulang daya baterai internal ventilator ICU", "Mendinginkan layar sentuh ventilator saat beroperasi", "Menghasilkan gelombang kejut listrik defibrilasi pasien, dan cukup dicatat pada ceklis harian", "Mengukur aliran inspirasi/ekspirasi dan menghitung volume tidal untuk kontrol serta alarm", 3, "Jawaban benar D. Flow sensor memberikan umpan balik real-time aliran dan volume napas; sensor kotor/lembap atau tidak terkalibrasi memicu error volume tidal. Pilihan A salah karena Pengisian baterai dilakukan rangkaian charger, bukan flow sensor napas. Pilihan B salah karena Pendinginan layar bukan fungsi sensor aliran sirkuit pernapasan. Pilihan C salah karena Gelombang kejut dihasilkan defibrillator, bukan ventilator ICU. Di lapangan: keluarkan alat dari pelayanan bila keselamatan pasien tidak terjamin, tandai statusnya, sediakan pengganti, lakukan pre-use check lengkap, dan dokumentasikan hasil pengujian. Rujukan SPO web: belum ada SPO terkait di Perpustakaan SPO web; isi soal adalah prinsip umum/manual dan tidak mengklaim SPO MHKN. Catatan penerapan SPO: SPO biomedis per alat belum ada di Perpustakaan web; kunci = prinsip umum/manual pabrikan. Custom tetap draft sampai approve admin."],
+  ["Pada Mesin Anestesi, apa tujuan sistem pengaman Hypoxic Guard (O2/N2O ratio controller)?", "Mencegah campuran hipoksik dengan menjaga oksigen minimal sekitar 25% saat N2O mengalir", "Mempercepat penguapan agen anestesi hingga mencapai 100%", "Mematikan lampu ruang operasi secara otomatis", "Menambah tekanan vakum suction secara otomatis", 0, "Jawaban benar A. Hypoxic guard melindungi pasien dari kekurangan oksigen dengan mengunci rasio aliran O2 dan N2O agar fraksi oksigen tidak pernah jatuh di bawah batas aman. Pilihan B salah karena Penguapan agen diatur vaporizer; hypoxic guard mengatur rasio O2 dan N2O. Pilihan C salah karena Lampu ruang operasi tidak dikendalikan sistem pengaman gas anestesi. Pilihan D salah karena Tekanan vakum suction berasal dari sistem vakum medis, bukan hypoxic guard. Di lapangan: amankan pasien dan jalan napas bersama tim klinis, siapkan ventilasi atau oksigen cadangan, periksa sirkuit dan suplai gas, baru lakukan uji fungsi alat sesuai manual. Rujukan SPO web: belum ada SPO terkait di Perpustakaan SPO web; isi soal adalah prinsip umum/manual dan tidak mengklaim SPO MHKN. Catatan penerapan SPO: SPO biomedis per alat belum ada di Perpustakaan web; kunci = prinsip umum/manual pabrikan. Custom tetap draft sampai approve admin."],
+  ["Mengapa pengujian energi keluaran (delivered energy) pada Defibrillator harus menggunakan Defibrillator Analyzer dengan beban standar 50 Ohm?", "Agar baterai defibrillator cepat habis dan diganti", "Beban 50 ohm menyimulasikan impedansi transtorakal untuk mengukur energi dan gelombang", "Karena alat tidak menyala tanpa kabel sepanjang 50 meter", "Untuk menguji kecerahan tombol panel defibrillator saja", 1, "Jawaban benar B. Impedansi standar 50 Ohm merupakan acuan IEC 60601-2-4 untuk memverifikasi akurasi energi kejut, waktu pengisian (charge time), dan sinkronisasi kardioversi. Pilihan A salah karena Menghabiskan baterai bukan tujuan pengujian energi defibrillator. Pilihan C salah karena Angka 50 ohm adalah nilai beban listrik, bukan panjang kabel 50 meter. Pilihan D salah karena Kecerahan tombol tidak membuktikan akurasi energi kejut yang terkirim. Di lapangan: keluarkan alat dari pelayanan bila keselamatan pasien tidak terjamin, tandai statusnya, sediakan pengganti, lakukan pre-use check lengkap, dan dokumentasikan hasil pengujian. Rujukan SPO web: belum ada SPO terkait di Perpustakaan SPO web; isi soal adalah prinsip umum/manual dan tidak mengklaim SPO MHKN. Catatan penerapan SPO: SPO biomedis per alat belum ada di Perpustakaan web; kunci = prinsip umum/manual pabrikan. Custom tetap draft sampai approve admin."],
+  ["Kalibrasi O2 cell ventilator pada 100% oksigen berulang kali gagal mencapai nilai yang diharapkan, padahal aliran gas kalibrasi benar. Kesimpulan dan tindakan yang paling tepat adalah?", "Naikkan tekanan oksigen sentral agar pembacaan cell ikut naik", "Turunkan nilai setelan FiO2 agar pembacaan terlihat sesuai", "O2 cell degradasi; ganti dan kalibrasi ulang sebelum alat dipakai", "Abaikan kegagalan karena kalibrasi 21% masih dapat dilakukan", 2, "Jawaban benar C. Sel oksigen elektrokimia melemah seiring umur; kegagalan kalibrasi titik tinggi yang berulang dengan aliran benar menandakan cell tidak lagi mampu membaca akurat dan harus diganti. Pilihan A salah karena Menaikkan tekanan sentral tidak memperbaiki sel yang degradasi dan membahayakan jaringan gas medis. Pilihan B salah karena Mengubah setelan FiO2 menutupi kesalahan ukur dan membuat terapi oksigen pasien tidak terkendali. Pilihan D salah karena Lulus di 21% saja tidak menjamin akurasi pada FiO2 tinggi yang dipakai pasien kritis. Di lapangan: keluarkan alat dari pelayanan atau tandai statusnya, ganti O2 cell sesuai tipe manual, kalibrasi 21% dan 100%, uji alarm FiO2, lalu dokumentasikan nomor seri dan tanggal penggantian. Rujukan SPO web: belum ada SPO terkait di Perpustakaan SPO web; isi soal adalah prinsip umum/manual dan tidak mengklaim SPO MHKN. Catatan penerapan SPO: SPO biomedis per alat belum ada di Perpustakaan web; kunci = prinsip umum/manual pabrikan. Custom tetap draft sampai approve admin."],
+  ["Saat operasi berlangsung, ESU menampilkan alarm kontak return electrode (REM/CQM) dan output berhenti. Tindakan tim yang paling aman adalah?", "Naikkan setting daya ESU agar energi tetap keluar melewati alarm, selama tidak ada alarm yang berbunyi", "Lepas patient plate dan lanjutkan operasi tanpa elektroda netral", "Teruskan aktivasi berulang sampai alarm hilang sendiri", "Hentikan aktivasi, periksa posisi dan kontak patient plate, kabel, serta kondisi kulit pasien sebelum melanjutkan", 3, "Jawaban benar D. Alarm REM/CQM berarti kontak elektroda netral tidak aman dan output diputus untuk mencegah luka bakar; kontak plate dan kabel harus diperbaiki sebelum energi RF diberikan lagi. Pilihan A salah karena Menaikkan daya memperbesar energi yang mencari jalur balik tidak aman dan memperparah risiko luka bakar. Pilihan B salah karena Tanpa elektroda netral arus RF mencari jalur balik lain melalui tubuh pasien, sangat berbahaya. Pilihan C salah karena Aktivasi berulang pada kontak buruk meningkatkan risiko luka bakar di titik kontak yang sempit. Di lapangan: komunikasikan penghentian ke operator bedah, periksa adhesi plate, area kontak, dan konektor kabel, ganti plate bila perlu, lalu uji fungsi ESU sebelum dilanjutkan. Rujukan SPO web: belum ada SPO terkait di Perpustakaan SPO web; isi soal adalah prinsip umum/manual dan tidak mengklaim SPO MHKN. Catatan penerapan SPO: SPO biomedis per alat belum ada di Perpustakaan web; kunci = prinsip umum/manual pabrikan. Custom tetap draft sampai approve admin."],
+  ["Apa arti ketertelusuran metrologi (metrological traceability) pada alat ukur/analyzer yang digunakan untuk kalibrasi alat kesehatan?", "Terhubung ke standar SI lewat rantai kalibrasi dengan ketidakpastian terukur", "Alat ukur dibeli dari toko daring dengan harga termurah", "Alat ukur memiliki stiker warna-warni dari teknisi internal, tanpa mengubah jadwal pemeliharaan rutin", "Alat ukur tidak perlu dikalibrasi ulang selama menyala", 0, "Jawaban benar A. Ketertelusuran metrologi (misalnya sertifikat terakreditasi KAN/ISO 17025) menjamin akurasi hasil uji dan keabsahan hukum sertifikat kalibrasi alat kesehatan. Pilihan B salah karena Harga dan tempat pembelian tidak membuktikan rantai ketertelusuran hasil ukur. Pilihan C salah karena Stiker internal tanpa sertifikat acuan tidak menjamin akurasi kalibrator. Pilihan D salah karena Kalibrator yang menyala tetap dapat bergeser akurasinya dan wajib dikalibrasi ulang. Di lapangan: periksa status label dan jadwal alat di inventaris, koordinasikan penarikan dengan unit pengguna, lakukan uji dengan standar terkalibrasi, lalu arsipkan sertifikat dan perbarui histori. Rujukan SPO web: belum ada SPO terkait di Perpustakaan SPO web; isi soal adalah prinsip umum/manual dan tidak mengklaim SPO MHKN. Catatan penerapan SPO: Traceability = prinsip metrologi umum; SPO kalibrasi belum ada."],
+  ["Satu-satunya ventilator di unit dinyatakan tidak laik pakai, sementara unit masih merawat pasien yang membutuhkannya. Tindakan biomedis yang benar adalah?", "Tetap memakai ventilator itu karena tidak ada pengganti di unit", "Tarik alat dari pelayanan, eskalasi segera untuk unit pengganti/pinjaman, dan komunikasikan risiko ke pimpinan unit serta manajemen", "Pindahkan ventilator ke unit lain yang tidak mengetahui statusnya, sesuai kebiasaan yang berjalan di unit", "Lepas label merahnya agar tidak menimbulkan kepanikan di unit", 1, "Jawaban benar B. Alat tidak laik pakai tidak boleh dipakai meski menjadi satu-satunya unit; tugas biomedis adalah menarik alat sekaligus mengeskalasi kebutuhan pengganti agar pelayanan pasien tetap aman. Pilihan A salah karena Ketiadaan pengganti tidak mengubah status tidak laik pakai dan tetap membahayakan pasien. Pilihan C salah karena Memindahkan alat bermasalah ke unit lain hanya memindahkan risiko ke pasien berikutnya. Pilihan D salah karena Melepas label menyembunyikan status bahaya dan melanggar pengendalian alat tidak laik pakai. Di lapangan: pasang label merah dan karantina alat, hubungi pimpinan unit dan manajemen untuk pengganti/pinjaman/rental darurat, catat keputusan dan waktu eskalasi, lalu percepat perbaikan atau pengadaan. Rujukan SPO web: SPO/MHG/FGA/028-00 hanya stiker PM, bukan label merah. Catatan penerapan SPO: Label merah tidak laik tidak diatur SPO web; prinsip umum, jangan klaim skema label MHKN."],
+  ["Mengapa kalibrasi ulang wajib dilakukan setelah alat medis mengalami perbaikan besar (major repair) pada modul pengukuran atau sumber energi?", "Karena warna casing alat berubah", "Tidak diperlukan jika jadwal tahunan masih 6 bulan lagi", "Akurasi dan keselamatan dapat bergeser setelah komponen kritis diganti", "Hanya untuk mengganti tanggal di stiker tanpa pengujian, dan ditinjau kembali pada shift berikutnya", 2, "Jawaban benar C. Penggantian komponen kritis dapat menggeser akurasi dan parameter keselamatan, sehingga uji fungsi dan kalibrasi ulang wajib membuktikan alat kembali laik sebelum dipakai pada pasien. Pilihan A salah karena Warna casing tidak memengaruhi akurasi modul pengukuran yang diganti. Pilihan B salah karena Jadwal tahunan yang masih lama tidak membuktikan alat aman setelah perbaikan besar. Pilihan D salah karena Mengganti tanggal stiker tanpa pengujian adalah pemalsuan status laik pakai. Di lapangan: periksa status label dan jadwal alat di inventaris, koordinasikan penarikan dengan unit pengguna, lakukan uji dengan standar terkalibrasi, lalu arsipkan sertifikat dan perbarui histori. Rujukan SPO web: belum ada SPO terkait di Perpustakaan SPO web; isi soal adalah prinsip umum/manual dan tidak mengklaim SPO MHKN. Catatan penerapan SPO: SPO biomedis per alat belum ada di Perpustakaan web; kunci = prinsip umum/manual pabrikan. Custom tetap draft sampai approve admin."],
+  ["Menurut SPO/MHG/FGA/028-00, informasi apa yang tercantum pada stiker maintenance alat?", "Nama pasien terakhir, harga beli alat, dan nomor telepon pribadi teknisi", "LOC, SN, INSPECTED BY, NOW, NEXT, dan PARAF", "Status laik pakai saja tanpa tanggal pemeriksaan berikutnya", "Nama vendor dan nilai kontrak pemeliharaan alat", 1, "Jawaban benar B. SPO/MHG/FGA/028-00 menetapkan kolom stiker maintenance LOC, SN, INSPECTED BY, NOW, NEXT, dan PARAF sehingga lokasi, nomor seri, pemeriksa, waktu pemeriksaan, jadwal berikutnya, dan pengesahan dapat ditelusuri. Pilihan A salah karena nama pasien adalah data rahasia, sedangkan harga beli dan nomor pribadi tidak termasuk kolom stiker menurut SPO tersebut. Pilihan C salah karena status laik pakai saja tidak menggantikan tanggal NOW dan NEXT yang wajib dicatat. Pilihan D salah karena nama vendor dan nilai kontrak adalah data administrasi pengadaan, bukan kolom stiker maintenance. Di lapangan: cocokkan LOC dan SN dengan inventaris, isi INSPECTED BY, NOW, NEXT, dan PARAF setelah pemeriksaan, lalu perbarui riwayat alat; jangan menganggap stiker ini sendiri sebagai label status laik pakai. Rujukan SPO web: SPO/MHG/FGA/028-00 (LOC/SN/INSPECTED BY/NOW/NEXT/PARAF). Catatan penerapan SPO: Isi label menurut SPO tidak memuat status laik; sesuaikan kunci/pembahasan ke kolom SPO 028."],
+  ["Apa fungsi utama sistem inventaris alat kesehatan berbasis QR Code / nomor inventaris unik di rumah sakit?", "Identifikasi cepat dan lacak riwayat PPM, kalibrasi, dan perbaikan", "Menggantikan kebutuhan perawatan fisik pada alat kesehatan, dan cukup dicatat pada ceklis harian", "Membuat alat tidak perlu terhubung ke sumber listrik", "Menghapus kewajiban uji keselamatan listrik alat medis", 0, "Jawaban benar A. Kode inventaris/QR unik menghubungkan unit fisik dengan seluruh catatan siklus hidup (life-cycle history), jadwal PPM, sertifikat kalibrasi, dan tiket perbaikan. Pilihan B salah karena QR inventaris membantu pelacakan, tetapi perawatan fisik alat tetap wajib dilakukan. Pilihan C salah karena Kode inventaris tidak memasok listrik untuk mengoperasikan alat medis. Pilihan D salah karena Identitas QR tidak menggantikan pengujian keselamatan listrik berkala. Di lapangan: periksa status label dan jadwal alat di inventaris, koordinasikan penarikan dengan unit pengguna, lakukan uji dengan standar terkalibrasi, lalu arsipkan sertifikat dan perbarui histori. Rujukan SPO web: SPO/MHG/FGA/028-00 (SN/lokasi di stiker). Catatan penerapan SPO: Identifikasi SN/lokasi didukung; QR inventaris = fungsi web, bukan SPO."],
+  ["Citra USG menunjukkan garis hitam menetap (dropout) di satu sisi layar pada semua preset. Pemeriksaan awal teknisi biomedis yang paling tepat adalah?", "Menaikkan gain setinggi mungkin agar garis hitam tertutup gambar", "Periksa probe dan kabel, bandingkan probe lain, uji dengan phantom", "Merendam probe dalam disinfektan pekat agar kristal piezoelektrik bersih kembali", "Mengganti monitor USG karena garis hitam pasti berasal dari layar", 1, "Jawaban benar B. Dropout menetap pada posisi sama mengarah ke elemen kristal atau kabel probe yang rusak; membandingkan probe lain dan uji phantom membedakan kerusakan probe dari masalah sistem. Pilihan A salah karena Gain tinggi hanya menutupi gejala dan mengorbankan mutu citra tanpa memperbaiki elemen yang mati. Pilihan C salah karena Perendaman disinfektan pekat dapat merusak lensa akustik dan segel probe, memperparah kerusakan. Pilihan D salah karena Mengganti monitor tanpa pengujian membuang biaya; dropout terlokalisasi lebih khas kerusakan probe. Di lapangan: dokumentasikan pola dropout dengan phantom, periksa retak lensa dan tekukan kabel, bandingkan dengan probe cadangan, lalu karantina probe rusak dan ajukan perbaikan/penggantian. Rujukan SPO web: belum ada SPO terkait di Perpustakaan SPO web; isi soal adalah prinsip umum/manual dan tidak mengklaim SPO MHKN. Catatan penerapan SPO: SPO biomedis per alat belum ada di Perpustakaan web; kunci = prinsip umum/manual pabrikan. Custom tetap draft sampai approve admin."],
+  ["Centrifuge laboratorium bergetar keras dan berbunyi tidak normal saat mulai berputar. Tindakan operator/teknisi yang paling aman adalah?", "Membuka tutup saat rotor masih berputar untuk melihat sumber bunyi", "Menahan bodi centrifuge dengan tangan sampai putaran stabil", "Hentikan putaran, tunggu rotor berhenti, periksa beban dan rotor", "Menambah kecepatan putaran agar getaran melewati titik resonansi", 2, "Jawaban benar C. Getaran keras menandakan beban tidak seimbang, tabung pecah, atau rotor bermasalah; putaran harus dihentikan dan rotor diperiksa setelah berhenti total sebelum alat dipakai lagi. Pilihan A salah karena Membuka tutup saat rotor berputar ribuan RPM sangat berbahaya dan seharusnya dicegah interlock. Pilihan B salah karena Menahan bodi dengan tangan tidak mengatasi ketidakseimbangan dan membahayakan operator bila rotor gagal. Pilihan D salah karena Menambah kecepatan memperbesar gaya ketidakseimbangan dan risiko rotor/tabung pecah. Di lapangan: matikan alat, tunggu rotor berhenti penuh, periksa keseimbangan dan pecahan tabung dengan APD sesuai risiko biologis, tandai alat bila rotor retak, dan laporkan ke biomedis. Rujukan SPO web: belum ada SPO terkait di Perpustakaan SPO web; isi soal adalah prinsip umum/manual dan tidak mengklaim SPO MHKN. Catatan penerapan SPO: SPO biomedis per alat belum ada di Perpustakaan web; kunci = prinsip umum/manual pabrikan. Custom tetap draft sampai approve admin."],
+  ["Pada alat Autoclave / Steam Sterilizer di CSSD, indikator apa yang digunakan untuk memverifikasi efektivitas penetrasi uap dan sterilisasi secara berkala?", "Hanya meraba hangatnya pintu luar autoclave dengan tangan, sesuai kebiasaan yang berjalan di unit", "Mengukur berat bersih ruangan CSSD setiap hari", "Mendengarkan bunyi pompa vakum autoclave saja", "Indikator fisika, kimia termasuk Bowie-Dick, dan biologi sesuai jadwal mutu CSSD", 3, "Jawaban benar D. Verifikasi tiga lapis (fisika, kimia termasuk uji vakum Bowie-Dick, dan biologi) memastikan sterilisasi instrumen bedah benar-benar tercapai. Pilihan A salah karena Pintu yang hangat tidak membuktikan penetrasi uap ke dalam muatan sterilisasi. Pilihan B salah karena Berat ruangan CSSD tidak berkaitan dengan efektivitas siklus autoclave. Pilihan C salah karena Bunyi pompa vakum saja tidak membuktikan suhu, tekanan, dan sterilitas tercapai. Di lapangan: bandingkan hasil dengan alat atau metode pembanding bila tersedia, catat gejala dan nilai ukur, lakukan perawatan sesuai manual, dan verifikasi ulang sebelum alat kembali dipakai. Rujukan SPO web: belum ada SPO terkait di Perpustakaan SPO web; isi soal adalah prinsip umum/manual dan tidak mengklaim SPO MHKN. Catatan penerapan SPO: SPO biomedis per alat belum ada di Perpustakaan web; kunci = prinsip umum/manual pabrikan. Custom tetap draft sampai approve admin."],
+  ["Apa kriteria umum dalam kajian penghapusan (decommissioning / condemnation) alat medis yang sudah tidak ekonomis?", "Perbaikan tak ekonomis, suku cadang diskontinu, sering rusak, atau tidak aman", "Alat baru berusia enam bulan tetapi warnanya kurang disukai, dan ditinjau kembali pada shift berikutnya", "Kabel power alat terlepas dari stopkontak dinding", "User belum membaca buku panduan penggunaan alat", 0, "Jawaban benar A. Keputusan penghapusan inventaris medis didasarkan pada kajian teknis-ekonomis (EOL/EOS, ketersediaan spare part, frekuensi downtime, dan keamanan klinis). Pilihan B salah karena Warna yang tidak disukai bukan kriteria teknis-ekonomis penghapusan alat. Pilihan C salah karena Kabel terlepas cukup disambungkan kembali dan bukan alasan condemnation. Pilihan D salah karena User yang belum terlatih membutuhkan pelatihan, bukan penghapusan alat. Di lapangan: amankan sampel atau pasien yang terdampak, periksa aksesori dan kondisi fisik alat, uji fungsi dengan bahan atau phantom yang sesuai, lalu karantina dan laporkan bila hasil tidak memenuhi syarat. Rujukan SPO web: SPO/MHKN/FMS/108-00 (label RUSAK, klasifikasi). Catatan penerapan SPO: Recall/condemnation/insiden alkes khusus belum ada SPO; penarikan alat rusak didukung SPO 108."],
+  ["Saat terjadi insiden keselamatan pasien yang diduga melibatkan kegagalan fungsi alat medis, langkah awal apa yang wajib dilakukan terhadap alat tersebut?", "Langsung pindahkan alat untuk dipakai pasien berikutnya", "Amankan alat, aksesori, dan setting terakhir tanpa mengubah log untuk investigasi KPRS", "Segera reset factory dan hapus seluruh memori alarm alat, tanpa mengubah jadwal pemeliharaan rutin", "Buang selang dan kabel aksesori sebelum alat diperiksa", 1, "Jawaban benar B. Mengamankan kondisi alat beserta aksesori dan log alarmnya sangat penting untuk analisis akar masalah (RCA) bersama Komite Keselamatan Pasien RS. Pilihan A salah karena Memakai alat terduga insiden pada pasien lain mengulangi risiko yang sama. Pilihan C salah karena Reset dan penghapusan log menghilangkan bukti penting untuk investigasi insiden. Pilihan D salah karena Aksesori yang dibuang dapat menghilangkan sumber kegagalan yang harus diperiksa. Di lapangan: bandingkan hasil dengan alat atau metode pembanding bila tersedia, catat gejala dan nilai ukur, lakukan perawatan sesuai manual, dan verifikasi ulang sebelum alat kembali dipakai. Rujukan SPO web: SPO/MHKN/FMS/108-00 (label RUSAK, klasifikasi). Catatan penerapan SPO: Recall/condemnation/insiden alkes khusus belum ada SPO; penarikan alat rusak didukung SPO 108."]
 ];
 
 function ensureWeeklyQuizSubmissionsSheet_(ss) {
   var headers = [
     'id', 'weekKey', 'month', 'weekNumber', 'team', 'username', 'nama', 'nik',
-    'timUnit', 'correctCount', 'totalQuestions', 'score', 'answersJson', 'submittedAt', 'createdAt'
+    'timUnit', 'correctCount', 'totalQuestions', 'score', 'answersJson', 'submittedAt', 'createdAt',
+    'rotationExpandedTopic', 'rotationRepeatedCount', 'rotationRemainingUnseen', 'rotationReason'
   ];
   var sh = ss.getSheetByName(WEEKLY_QUIZ_SUBMISSIONS_SHEET_NAME);
   if (!sh) {
@@ -11633,9 +11849,14 @@ function ensureWeeklyQuizSubmissionsSheet_(ss) {
 }
 
 function ensureWeeklyQuizQuestionsSheet_(ss) {
+  // [Kuis 2027-01-02] Kolom status/active/reviewedBy/reviewedAt DITAMBAH di
+  // akhir (ensureSheetHeaders_ menambahkannya ke sheet lama tanpa mengubah
+  // kolom lama). Migrasi: baris lama status kosong = APPROVED warisan,
+  // active kosong = aktif. Tidak ada data lama yang dihapus/diubah paksa.
   var headers = [
     'id', 'weekNumber', 'team', 'topic', 'question', 'optionsJson',
-    'correctIndex', 'explanation', 'createdBy', 'createdAt'
+    'correctIndex', 'explanation', 'createdBy', 'createdAt',
+    'status', 'active', 'reviewedBy', 'reviewedAt'
   ];
   var sh = ss.getSheetByName(WEEKLY_QUIZ_QUESTIONS_SHEET_NAME);
   if (!sh) {
@@ -11682,7 +11903,11 @@ function readWeeklyQuizSubmissionsFromSheet_(ss) {
       score: Number(r[11]) || 0,
       answers: answersObj,
       submittedAt: stripLeadingQuote_(r[13]) || new Date().toISOString(),
-      createdAt: Number(r[14]) || Date.now()
+      createdAt: Number(r[14]) || Date.now(),
+      rotationExpandedTopic: Number(r[15]) || 0,
+      rotationRepeatedCount: Number(r[16]) || 0,
+      rotationRemainingUnseen: r[17] === '' || r[17] === undefined ? undefined : Number(r[17]),
+      rotationReason: String(r[18] || '').trim() || undefined
     });
   }
   list.sort(function(a, b) { return (b.createdAt || 0) - (a.createdAt || 0); });
@@ -11718,10 +11943,482 @@ function readWeeklyQuizQuestionsFromSheet_(ss) {
       explanation: String(r[7] || '').trim(),
       isCustom: true,
       createdBy: String(r[8] || '').trim() || undefined,
-      createdAt: Number(r[9]) || Date.now()
+      createdAt: Number(r[9]) || Date.now(),
+      status: quizQuestionStatus_({ status: r[10] }),
+      statusLegacy: !String(r[10] || '').trim(),
+      active: quizQuestionActive_({ active: r[11] }),
+      reviewedBy: String(r[12] || '').trim() || undefined,
+      reviewedAt: Number(r[13]) || undefined
     });
   }
   return list;
+}
+
+
+// ============================================================================
+// [Kuis 2027-01-02] ROTASI SOAL BULANAN ANTI-ULANG + PENGINGAT ADMIN
+// Pemilihan deterministik per akun/tim/periode (YYYY-MM-W1..W4) dari pool
+// AKTIF/APPROVED saja. Soal yang belum pernah dikerjakan peserta (dari
+// answersJson riwayat periode SEBELUMNYA) didahulukan: topik minggu ini
+// dulu, lalu topik lain yang relevan (perluasan dicatat alasannya), baru
+// pengulangan soal yang paling jarang/paling lama tidak dikerjakan.
+// Draft/rejected/nonaktif tidak pernah masuk pool. Tidak ada migrasi
+// destruktif: riwayat lama dibaca apa adanya; metadata rotasi hanya
+// ditambah sebagai kolom baru di akhir sheet Kuis_Mingguan.
+// ============================================================================
+function quizRotationCatalog_(ss) {
+  var catalog = [];
+  var seen = {};
+  for (var idx = 0; idx < BUILTIN_WEEKLY_QUESTION_TUPLES_.length; idx++) {
+    if (quizBuiltinDisabled_(idx)) continue;
+    var c = idx % 40;
+    var team = c < 20 ? 'FMS' : 'BIOMEDIS';
+    var week = Math.floor((c % 20) / 5) + 1;
+    var id = quizBuiltinId_(idx);
+    if (seen[id]) continue;
+    seen[id] = true;
+    catalog.push({ id: id, team: team, weekNumber: week, source: 'bawaan' });
+  }
+  var custom = readWeeklyQuizQuestionsFromSheet_(ss);
+  for (var i = 0; i < custom.length; i++) {
+    var q = custom[i];
+    if (quizQuestionStatus_(q) !== 'APPROVED' || !quizQuestionActive_(q)) continue;
+    if (seen[String(q.id)]) continue;
+    seen[String(q.id)] = true;
+    catalog.push({
+      id: String(q.id),
+      team: q.team === 'BIOMEDIS' ? 'BIOMEDIS' : 'FMS',
+      weekNumber: Number(q.weekNumber) || 1,
+      source: 'custom'
+    });
+  }
+  return catalog;
+}
+
+function quizRotationHistory_(submissions, username, team, weekKey) {
+  var user = String(username || '').trim().toLowerCase();
+  var history = {};
+  (Array.isArray(submissions) ? submissions : []).forEach(function (sub) {
+    if (!sub || String(sub.username || '').trim().toLowerCase() !== user) return;
+    if ((sub.team === 'BIOMEDIS' ? 'BIOMEDIS' : 'FMS') !== team) return;
+    // Hanya periode sebelum periode target: paket periode berjalan stabil
+    // walau peserta sudah submit, dan pratinjau periode lama tidak
+    // tercemar riwayat sesudahnya. weekKey YYYY-MM-Wn terurut leksikografis.
+    if (!sub.weekKey || String(sub.weekKey) >= String(weekKey)) return;
+    var answers = sub.answers && typeof sub.answers === 'object' ? sub.answers : {};
+    Object.keys(answers).forEach(function (qid) {
+      if (!history[qid]) history[qid] = { count: 0, lastWeekKey: '' };
+      history[qid].count++;
+      if (String(sub.weekKey) > history[qid].lastWeekKey) {
+        history[qid].lastWeekKey = String(sub.weekKey);
+      }
+    });
+  });
+  return history;
+}
+
+function quizRotationSelect_(catalog, history, options) {
+  var opts = options || {};
+  var team = opts.team === 'BIOMEDIS' ? 'BIOMEDIS' : 'FMS';
+  var weekNumber = [1, 2, 3, 4].indexOf(Number(opts.weekNumber)) !== -1 ? Number(opts.weekNumber) : 1;
+  var weekKey = String(opts.weekKey || '');
+  var username = String(opts.username || '').trim().toLowerCase();
+  var count = Math.max(1, Math.min(20, Number(opts.count) || 5));
+  var pool = (Array.isArray(catalog) ? catalog : []).filter(function (q) {
+    return q && q.id && (q.team === 'BIOMEDIS' ? 'BIOMEDIS' : 'FMS') === team;
+  });
+  var hist = history || {};
+  function tierOf(q) {
+    var seenCount = hist[q.id] ? Number(hist[q.id].count) || 0 : 0;
+    var sameTopic = Number(q.weekNumber) === weekNumber;
+    if (seenCount === 0) return sameTopic ? 0 : 1;
+    return sameTopic ? 2 : 3;
+  }
+  var ranked = pool.slice().sort(function (a, b) {
+    var ta = tierOf(a); var tb = tierOf(b);
+    if (ta !== tb) return ta - tb;
+    var ca = hist[a.id] ? Number(hist[a.id].count) || 0 : 0;
+    var cb = hist[b.id] ? Number(hist[b.id].count) || 0 : 0;
+    if (ca !== cb) return ca - cb;
+    var la = hist[a.id] ? String(hist[a.id].lastWeekKey || '') : '';
+    var lb = hist[b.id] ? String(hist[b.id].lastWeekKey || '') : '';
+    if (la !== lb) return la < lb ? -1 : 1;
+    var ha = quizHashSeed_('mhkn-quiz-rotation::' + weekKey + '::' + team + '::' + username + '::' + a.id);
+    var hb = quizHashSeed_('mhkn-quiz-rotation::' + weekKey + '::' + team + '::' + username + '::' + b.id);
+    if (ha !== hb) return ha - hb;
+    return String(a.id) < String(b.id) ? -1 : 1;
+  });
+  var selected = ranked.slice(0, Math.min(count, ranked.length));
+  var expanded = selected.filter(function (q) { return Number(q.weekNumber) !== weekNumber; });
+  var repeated = selected.filter(function (q) { return hist[q.id] && Number(hist[q.id].count) > 0; });
+  var unseenBefore = pool.filter(function (q) { return !hist[q.id]; }).length;
+  var unseenSelected = selected.filter(function (q) { return !hist[q.id]; }).length;
+  var reasons = [];
+  if (expanded.length > 0) {
+    reasons.push('Pool topik minggu ' + weekNumber + ' yang belum pernah dikerjakan tidak cukup, ' +
+      expanded.length + ' soal diambil dari topik minggu lain tim ' + team + '.');
+  }
+  if (repeated.length > 0) {
+    reasons.push('Pool aktif tim ' + team + ' sudah pernah dikerjakan semua oleh peserta ini, ' +
+      repeated.length + ' soal diulang dari yang paling jarang/paling lama tidak dikerjakan (siklus baru).');
+  }
+  return {
+    team: team,
+    weekKey: weekKey,
+    weekNumber: weekNumber,
+    username: username,
+    questionIds: selected.map(function (q) { return q.id; }),
+    poolActiveTotal: pool.length,
+    topicPoolActiveTotal: pool.filter(function (q) { return Number(q.weekNumber) === weekNumber; }).length,
+    unseenBefore: unseenBefore,
+    remainingUnseenAfter: Math.max(0, unseenBefore - unseenSelected),
+    expandedTopicCount: expanded.length,
+    repeatedCount: repeated.length,
+    reason: reasons.join(' ')
+  };
+}
+
+function quizRotationPlan_(ss, username, team, weekKey, count) {
+  var match = String(weekKey || '').match(/^(\d{4}-\d{2})-W([1-4])$/);
+  var wk = match ? weekKey : quizCurrentWeekKey_(Date.now());
+  var weekNumber = match ? Number(match[2]) : Number(wk.slice(-1));
+  var catalog = quizRotationCatalog_(ss);
+  var submissions = readWeeklyQuizSubmissionsFromSheet_(ss);
+  var history = quizRotationHistory_(submissions, username, team, wk);
+  return quizRotationSelect_(catalog, history, {
+    username: username, team: team, weekKey: wk, weekNumber: weekNumber, count: count
+  });
+}
+
+// Ringkasan pengingat admin (di dalam web saja, tanpa WA/email keluar):
+// draft custom menunggu approve per tim/minggu + pool aktif dan sisa
+// soal belum pernah per peserta yang sudah pernah submit.
+function quizAdminReminderSummary_(ss) {
+  var catalog = quizRotationCatalog_(ss);
+  var custom = readWeeklyQuizQuestionsFromSheet_(ss);
+  var submissions = readWeeklyQuizSubmissionsFromSheet_(ss);
+  var teams = {};
+  ['FMS', 'BIOMEDIS'].forEach(function (team) {
+    var byWeek = {};
+    for (var w = 1; w <= 4; w++) byWeek[w] = { draft: 0, active: 0 };
+    var draftTotal = 0;
+    var oldestDraftAt = null;
+    custom.forEach(function (q) {
+      var qTeam = q.team === 'BIOMEDIS' ? 'BIOMEDIS' : 'FMS';
+      if (qTeam !== team) return;
+      if (quizQuestionStatus_(q) === 'DRAFT') {
+        draftTotal++;
+        byWeek[Number(q.weekNumber) || 1].draft++;
+        var created = Number(q.createdAt) || null;
+        if (created && (oldestDraftAt === null || created < oldestDraftAt)) oldestDraftAt = created;
+      }
+    });
+    var activeTotal = 0;
+    catalog.forEach(function (q) {
+      if (q.team !== team) return;
+      activeTotal++;
+      byWeek[Number(q.weekNumber) || 1].active++;
+    });
+    // Sisa belum pernah tersedikit di antara peserta yang sudah pernah
+    // submit untuk tim ini; peserta baru sisa = seluruh pool aktif.
+    var seenByUser = {};
+    submissions.forEach(function (sub) {
+      if ((sub.team === 'BIOMEDIS' ? 'BIOMEDIS' : 'FMS') !== team) return;
+      var user = String(sub.username || '').trim().toLowerCase();
+      if (!user) return;
+      if (!seenByUser[user]) seenByUser[user] = {};
+      var answers = sub.answers && typeof sub.answers === 'object' ? sub.answers : {};
+      Object.keys(answers).forEach(function (qid) { seenByUser[user][qid] = true; });
+    });
+    var activeIds = {};
+    catalog.forEach(function (q) { if (q.team === team) activeIds[q.id] = true; });
+    var minRemaining = activeTotal;
+    var participantsLow = 0;
+    Object.keys(seenByUser).forEach(function (user) {
+      var seenActive = Object.keys(seenByUser[user]).filter(function (qid) { return activeIds[qid]; }).length;
+      var remaining = Math.max(0, activeTotal - seenActive);
+      if (remaining < minRemaining) minRemaining = remaining;
+      if (remaining < 10) participantsLow++;
+    });
+    teams[team] = {
+      draftTotal: draftTotal,
+      byWeek: byWeek,
+      activeTotal: activeTotal,
+      minRemainingUnseen: minRemaining,
+      participantsLow: participantsLow,
+      oldestDraftAt: oldestDraftAt,
+      poolLow: activeTotal < 20 || minRemaining < 10
+    };
+  });
+  var draftTotalAll = teams.FMS.draftTotal + teams.BIOMEDIS.draftTotal;
+  return {
+    draftTotal: draftTotalAll,
+    teams: teams,
+    poolLow: teams.FMS.poolLow || teams.BIOMEDIS.poolLow,
+    needsReview: draftTotalAll > 0 || teams.FMS.poolLow || teams.BIOMEDIS.poolLow
+  };
+}
+
+
+// ============================================================================
+// [Kuis 2027-01-02] LOCK AMAN KUIS MINGGUAN
+// Default NONAKTIF. Admin menyalakan hanya setelah soal diperbaiki.
+// Konfigurasi di Script Properties (pola config yang sudah ada, tanpa
+// migrasi sheet): FMS_QUIZ_LOCK_CONFIG_V1 =
+// {enabled, lockStartsAt, graceDays, enabledAt, updatedBy, updatedAt}.
+// Masa tenggang: lock efektif = (lockStartsAt || enabledAt) + graceDays hari.
+// Selama tenggang menu terbuka + pengingat; sesudahnya teknisi non-admin
+// yang belum menyelesaikan kuis minggu berjalan terkunci, kecuali menu
+// darurat (Kuis, Laporan, Tiket Portal, profil/logout, health).
+// Admin bebas. Kanit bebas HANYA bila jabatan profil memuat penanda andal
+// KANIT/KEPALA UNIT; tanpa penanda itu tidak ditebak (perlu akun admin/
+// penanda profil). Akun Tamu bebas karena tidak bisa mengirim kuis.
+// ============================================================================
+var QUIZ_LOCK_PROP_KEY_ = 'FMS_QUIZ_LOCK_CONFIG_V1';
+var __currentQuizLockStatus_ = null;
+
+function quizLockDefaultConfig_() {
+  return { enabled: false, lockStartsAt: '', graceDays: 0, enabledAt: '', updatedBy: '', updatedAt: '' };
+}
+
+function readQuizLockConfig_() {
+  var cfg = quizLockDefaultConfig_();
+  try {
+    var raw = PropertiesService.getScriptProperties().getProperty(QUIZ_LOCK_PROP_KEY_);
+    if (raw) {
+      var parsed = JSON.parse(raw);
+      if (parsed && typeof parsed === 'object') {
+        cfg.enabled = parsed.enabled === true;
+        cfg.lockStartsAt = String(parsed.lockStartsAt || '');
+        cfg.graceDays = Math.max(0, Math.min(30, Number(parsed.graceDays) || 0));
+        cfg.enabledAt = String(parsed.enabledAt || '');
+        cfg.updatedBy = String(parsed.updatedBy || '');
+        cfg.updatedAt = String(parsed.updatedAt || '');
+      }
+    }
+  } catch (e) {}
+  return cfg;
+}
+
+function quizLockEffectiveAtMs_(cfg) {
+  if (!cfg || !cfg.enabled) return null;
+  var baseRaw = cfg.lockStartsAt || cfg.enabledAt || '';
+  var baseMs = baseRaw ? Date.parse(baseRaw) : NaN;
+  if (!isFinite(baseMs)) return null;
+  return baseMs + Math.max(0, Number(cfg.graceDays) || 0) * 86400000;
+}
+
+function quizCurrentWeekKey_(nowMs) {
+  var d = new Date(nowMs || Date.now());
+  var month = Utilities.formatDate(d, APP_TIMEZONE_, 'yyyy-MM');
+  var day = Number(Utilities.formatDate(d, APP_TIMEZONE_, 'd')) || 1;
+  var week = day <= 7 ? 1 : day <= 14 ? 2 : day <= 21 ? 3 : 4;
+  return month + '-W' + week;
+}
+
+function quizIsKanitProfile_(jabatan) {
+  var text = ' ' + String(jabatan || '').toUpperCase().replace(/[^A-Z0-9]+/g, ' ') + ' ';
+  return text.indexOf(' KANIT ') !== -1 || text.indexOf(' KEPALA UNIT ') !== -1;
+}
+
+// Logika murni lock (diuji Node): tanpa akses sheet/properties.
+function quizLockEvaluate_(input) {
+  var cfg = (input && input.config) || quizLockDefaultConfig_();
+  var nowMs = Number(input && input.nowMs) || Date.now();
+  var role = String((input && input.role) || '').toUpperCase();
+  var weekKey = String((input && input.weekKey) || '');
+  var profileTeam = (input && input.profileTeam) || null;
+  var completed = Boolean(input && input.completed);
+  var effectiveAtMs = quizLockEffectiveAtMs_(cfg);
+  var base = {
+    enabled: Boolean(cfg.enabled),
+    weekKey: weekKey,
+    team: profileTeam,
+    completed: completed,
+    lockEffectiveAt: effectiveAtMs ? new Date(effectiveAtMs).toISOString() : '',
+    graceDays: Math.max(0, Number(cfg.graceDays) || 0),
+    locked: false,
+    grace: false
+  };
+  if (!cfg.enabled) { base.state = 'off'; return base; }
+  if (role === 'ADMIN' || role === 'TAMU' || !role || quizIsKanitProfile_(input && input.jabatan)) {
+    base.state = 'exempt';
+    return base;
+  }
+  if (completed) { base.state = 'completed'; return base; }
+  if (effectiveAtMs !== null && nowMs < effectiveAtMs) {
+    base.state = 'grace';
+    base.grace = true;
+    return base;
+  }
+  base.state = profileTeam ? 'locked' : 'unverified';
+  base.locked = true;
+  return base;
+}
+
+// RPC yang tetap boleh saat terkunci (darurat + kuis + profil/health).
+// getCoreData/getAllData boleh tetapi isinya disaring server saat terkunci;
+// getModuleData hanya grup 'sdm' (kuis).
+var QUIZ_LOCK_ALLOWED_RPC_ = {
+  healthCheck: true,
+  getBootstrapConfig: true,
+  authenticateUser: true,
+  getBmkgWeather: true,
+  getQuizLockStatus: true,
+  getQuizRotationPlan: true,
+  saveWeeklyQuizSubmission: true,
+  updateOwnProfile: true,
+  getCoreData: true,
+  getAllData: true,
+  getHistoricalReports: true,
+  saveReport: true,
+  uploadPhotoToDrive: true,
+  appendAuditLog: true,
+  importPortalTicketsBatch: true,
+  updatePortalTicketAction: true,
+  syncTiketDariGmail: true
+};
+
+function quizLockRpcAllowed_(fnName, args) {
+  if (fnName === 'getModuleData') {
+    return String((args && args[0]) || '').trim().toLowerCase() === 'sdm';
+  }
+  return QUIZ_LOCK_ALLOWED_RPC_[fnName] === true;
+}
+
+function quizLockStatusForSession_(session, ss) {
+  var cfg = readQuizLockConfig_();
+  var weekKey = quizCurrentWeekKey_(Date.now());
+  if (!session || !session.username) {
+    return quizLockEvaluate_({ config: cfg, nowMs: Date.now(), role: '', weekKey: weekKey });
+  }
+  if (__currentQuizLockStatus_ && __currentQuizLockStatus_.username === session.username &&
+      __currentQuizLockStatus_.weekKey === weekKey) {
+    return __currentQuizLockStatus_;
+  }
+  var profile = null;
+  var completed = false;
+  var profileTeam = null;
+  if (cfg.enabled && session.role !== 'ADMIN' && session.role !== 'TAMU') {
+    var spreadsheet = ss || getSpreadsheet_();
+    profile = getQuizSubmitterProfile_(spreadsheet, session.username);
+    profileTeam = profile ? quizTeamForProfile_(profile.tim, profile.jabatan) : null;
+    if (profileTeam) {
+      var subs = readWeeklyQuizSubmissionsFromSheet_(spreadsheet);
+      completed = subs.some(function (sub) {
+        return sub.weekKey === weekKey && sub.team === profileTeam &&
+          String(sub.username || '').toLowerCase() === String(session.username).toLowerCase();
+      });
+    }
+  }
+  var status = quizLockEvaluate_({
+    config: cfg,
+    nowMs: Date.now(),
+    role: session.role,
+    jabatan: profile ? profile.jabatan : '',
+    profileTeam: profileTeam,
+    completed: completed,
+    weekKey: weekKey
+  });
+  status.username = session.username;
+  status.config = {
+    enabled: cfg.enabled,
+    lockStartsAt: cfg.lockStartsAt,
+    graceDays: cfg.graceDays,
+    updatedBy: cfg.updatedBy,
+    updatedAt: cfg.updatedAt
+  };
+  __currentQuizLockStatus_ = status;
+  return status;
+}
+
+function getQuizLockStatus(actorRole) {
+  var session = null;
+  try { session = requireVerifiedSession_(actorRole || ''); } catch (e) { session = __currentRpcSession_; }
+  return { ok: true, quizLock: quizLockStatusForSession_(session) };
+}
+
+function getQuizLockConfig(actorRole) {
+  assertAdminActorRole_(actorRole);
+  return { ok: true, config: readQuizLockConfig_() };
+}
+
+function saveQuizLockConfig(config, actorRole) {
+  var session = assertAdminActorRole_(actorRole);
+  if (!config || typeof config !== 'object') throw new Error('Konfigurasi lock kuis tidak valid.');
+  var prev = readQuizLockConfig_();
+  var enabled = config.enabled === true;
+  var lockStartsAt = String(config.lockStartsAt || '').trim();
+  if (lockStartsAt && !isFinite(Date.parse(lockStartsAt))) {
+    throw new Error('Tanggal/jam mulai lock tidak valid.');
+  }
+  var next = {
+    enabled: enabled,
+    lockStartsAt: lockStartsAt,
+    graceDays: Math.max(0, Math.min(30, Math.round(Number(config.graceDays) || 0))),
+    enabledAt: enabled ? (prev.enabled && prev.enabledAt ? prev.enabledAt : new Date().toISOString()) : '',
+    updatedBy: session.username || '',
+    updatedAt: new Date().toISOString()
+  };
+  PropertiesService.getScriptProperties().setProperty(QUIZ_LOCK_PROP_KEY_, JSON.stringify(next));
+  __currentQuizLockStatus_ = null;
+  appendAuditLog_({
+    actorUsername: session.username,
+    actorName: session.username,
+    actorRole: session.role,
+    module: 'KUIS_MINGGUAN',
+    action: 'SAVE_QUIZ_LOCK_CONFIG',
+    targetId: 'quiz-lock',
+    summary: 'Lock kuis ' + (next.enabled ? 'DIAKTIFKAN' : 'DINONAKTIFKAN') +
+      ' mulai ' + (next.lockStartsAt || next.enabledAt || '-') +
+      ' tenggang ' + next.graceDays + ' hari'
+  });
+  return { ok: true, config: next, quizLock: quizLockStatusForSession_(session) };
+}
+
+// Saring bundle data saat terkunci: hanya laporan, tiket, identitas tim,
+
+function getQuizRotationPlan(team, weekKey, actorRole) {
+  var session = requireVerifiedSession_(actorRole);
+  var ss = getSpreadsheet_();
+  var profile = getQuizSubmitterProfile_(ss, session.username);
+  var profileTeam = profile ? quizTeamForProfile_(profile.tim, profile.jabatan) : null;
+  var requestedTeam = String(team || '').trim().toUpperCase() === 'BIOMEDIS' ? 'BIOMEDIS' : 'FMS';
+  if (session.role !== 'ADMIN' && profileTeam && requestedTeam !== profileTeam) {
+    throw new Error('Akses Ditolak: Tim kuis Anda terkunci ke Tim ' + profileTeam + ' mengikuti profil akun.');
+  }
+  var planTeam = session.role === 'ADMIN' ? requestedTeam : (profileTeam || requestedTeam);
+  return { ok: true, rotation: quizRotationPlan_(ss, session.username, planTeam, weekKey, 5) };
+}
+
+function getQuizAdminReminder(actorRole) {
+  assertAdminActorRole_(actorRole);
+  return { ok: true, reminder: quizAdminReminderSummary_(getSpreadsheet_()) };
+}
+
+// dan kuis yang dikirim; menu lain kosong sampai kuis selesai.
+function quizLockFilterCore_(core, status) {
+  if (!status || !status.locked) return core;
+  return {
+    reports: core.reports || [],
+    users: core.users || [],
+    teams: core.teams || [],
+    members: core.members || [],
+    inventory: [],
+    stockLogs: [],
+    rosterByMonth: {},
+    rosterOrderByMonth: {},
+    utilities: [],
+    pdamLogs: [],
+    kwhLogs: [],
+    solarLogs: [],
+    portalTickets: core.portalTickets || [],
+    dailyChecklistRecords: [],
+    auditLogs: [],
+    historyWindow: core.historyWindow,
+    lazyMode: true,
+    quizLock: status
+  };
 }
 
 // --- Skor kuis dihitung ulang di server -------------------------------------
@@ -11769,21 +12466,29 @@ function quizAnswerKeyMap_(ss) {
     var c = idx % 40;
     var team = c < 20 ? 'FMS' : 'BIOMEDIS';
     var week = Math.floor((c % 20) / 5) + 1;
-    var qnum = (idx < 40 ? 0 : 5) + (idx % 5) + 1;
-    var id = (team === 'FMS' ? 'fms' : 'bio') + '-w' + week + '-q' + qnum;
+    var id = quizBuiltinId_(idx);
     var tuple = BUILTIN_WEEKLY_QUESTION_TUPLES_[idx];
     var correct = Number(tuple[5]);
     map[id] = {
       correctIndex: Number.isInteger(correct) && correct >= 0 && correct < 4 ? correct : 0,
       optionCount: 4,
       team: team,
-      weekNumber: week
+      weekNumber: week,
+      // Soal bawaan nonaktif (bekukan merah) keluar dari pool frontend,
+      // tetapi tetap dinilai di sini agar submit yang sudah terlanjur
+      // mengerjakan tidak kehilangan skor/feedback.
+      active: !quizBuiltinDisabled_(idx),
+      explanation: String(tuple[6] || '')
     };
   }
   // Soal kustom dari sheet (data internal, tidak dikirim ke non-admin).
   var custom = readWeeklyQuizQuestionsFromSheet_(ss);
   for (var i = 0; i < custom.length; i++) {
     var q = custom[i];
+    // [Kuis 2027-01-02] Hanya APPROVED yang masuk key map. DRAFT/REJECTED
+    // tidak bisa dinilai/dijawab peserta. APPROVED nonaktif tetap dinilai
+    // (pool frontend yang mengeluarkannya) demi submit yang sudah berjalan.
+    if (quizQuestionStatus_(q) !== 'APPROVED') continue;
     var opts = (Array.isArray(q.options) ? q.options : [])
       .map(function (o) { return String(o || '').trim(); })
       .filter(Boolean);
@@ -11795,7 +12500,9 @@ function quizAnswerKeyMap_(ss) {
         correctIndex: Number.isInteger(cIdx) && cIdx >= 0 && cIdx < optionCount ? cIdx : 0,
         optionCount: optionCount,
         team: q.team === 'BIOMEDIS' ? 'BIOMEDIS' : 'FMS',
-        weekNumber: Number(q.weekNumber) || 1
+        weekNumber: Number(q.weekNumber) || 1,
+        active: quizQuestionActive_(q),
+        explanation: String(q.explanation || '')
       };
     }
   }
@@ -11814,7 +12521,8 @@ function getQuizSubmitterProfile_(ss, username) {
       return {
         nama: String(isNewSchema ? (rows[i][1] || target) : (rows[i][3] || target)).trim(),
         nik: isNewSchema ? String(rows[i][2] || '') : '',
-        tim: String(isNewSchema ? (rows[i][9] || '') : (rows[i][4] || '')).trim()
+        tim: String(isNewSchema ? (rows[i][9] || '') : (rows[i][4] || '')).trim(),
+        jabatan: isNewSchema ? String(rows[i][6] || '').trim() : ''
       };
     }
   }
@@ -11859,6 +12567,25 @@ function saveWeeklyQuizSubmission(sub, actorRole) {
     var submitterNik = profile ? profile.nik : String(sub.nik || '');
     var submitterTim = (profile && profile.tim) ? profile.tim : sanitizeSheetText_(sub.timUnit || team, 80);
 
+    // [Kuis 2027-01-02] Tim dikunci mengikuti profil akun. Non-admin tidak
+    // bisa mencatat skor tim lain; profil yang tidak jelas ditolak dengan
+    // pesan verifikasi (tidak ditebak). Admin/owner boleh kedua tim.
+    var profileTeam = profile ? quizTeamForProfile_(profile.tim, profile.jabatan) : null;
+    if (session.role !== 'ADMIN' && !isOwnerSession) {
+      if (!profileTeam) {
+        throw new Error(
+          'Tim kuis akun Anda belum terverifikasi dari profil (tim/jabatan belum jelas). ' +
+          'Hubungi admin untuk melengkapi profil sebelum mengirim kuis.'
+        );
+      }
+      if (profileTeam !== team) {
+        throw new Error(
+          'Akses Ditolak: Tim kuis Anda terkunci ke Tim ' + profileTeam +
+          ' mengikuti profil akun, tidak bisa mengirim untuk Tim ' + team + '.'
+        );
+      }
+    }
+
     // Skor: wajib ada jawaban untuk non-admin dan dihitung ulang di server.
     var answers = sub.answers && typeof sub.answers === 'object' && !Array.isArray(sub.answers)
       ? sub.answers
@@ -11868,29 +12595,48 @@ function saveWeeklyQuizSubmission(sub, actorRole) {
     var correctCount;
     var totalQuestions;
     var verifiedScore = false;
+    var quizFeedbackResult = [];
     if (answerIds.length > 0) {
       var keyMap = quizAnswerKeyMap_(ss);
       var knownCount = 0;
       var correct = 0;
       var cleanAnswers = {};
+      var quizFeedback = [];
       for (var a = 0; a < answerIds.length; a++) {
         var qid = String(answerIds[a]);
         var ansVal = Number(answers[qid]);
         if (!Number.isInteger(ansVal) || ansVal < 0 || ansVal > 10) continue;
         cleanAnswers[qid] = ansVal;
         var key = keyMap[qid];
-        if (!key || key.team !== team || key.weekNumber !== weekNumber) continue;
+        // Rotasi anti-ulang boleh memperluas topik ke minggu lain dalam
+        // tim yang sama; tim lain tetap tidak dinilai.
+        if (!key || key.team !== team) continue;
         knownCount++;
         var order = quizShuffledIndices_(
           key.optionCount,
           'mhkn-quiz-opt::' + weekKey + '::' + team + '::' + submitterUsername + '::' + qid
         );
-        if (ansVal === order.indexOf(key.correctIndex)) correct++;
+        var correctDisplayIndex = order.indexOf(key.correctIndex);
+        var isCorrectAnswer = ansVal === correctDisplayIndex;
+        if (isCorrectAnswer) correct++;
+        // [Kuis 2027-01-02] Feedback resmi dari server SETELAH submit:
+        // indeks tampilan (sesuai urutan acak peserta) + indeks asal,
+        // benar/salah, dan pembahasan. Frontend tidak lagi menebak kunci.
+        quizFeedback.push({
+          id: qid,
+          selectedDisplayIndex: ansVal,
+          selectedOriginalIndex: ansVal >= 0 && ansVal < order.length ? order[ansVal] : null,
+          correctDisplayIndex: correctDisplayIndex,
+          correctOriginalIndex: key.correctIndex,
+          isCorrect: isCorrectAnswer,
+          explanation: String(key.explanation || '')
+        });
       }
       if (knownCount === 0) {
         throw new Error('Jawaban kuis tidak dikenal server. Muat ulang soal lalu kirim lagi.');
       }
       answers = cleanAnswers;
+      quizFeedbackResult = quizFeedback;
       correctCount = correct;
       // Paket kuis berisi 5 soal; total lebih kecil dari itu tidak diterima
       // agar menjawab sebagian soal tidak menghasilkan skor penuh.
@@ -11904,6 +12650,11 @@ function saveWeeklyQuizSubmission(sub, actorRole) {
       throw new Error('Jawaban kuis wajib disertakan agar skor dapat diverifikasi server.');
     }
     var score = totalQuestions > 0 ? Math.round((correctCount / totalQuestions) * 100) : 0;
+    // Metadata rotasi dihitung server (bukan klaim client) untuk audit
+    // perluasan topik/pengulangan dan sisa pool peserta ini.
+    var rotationPlan = quizRotationPlan_(ss, submitterUsername, team, weekKey, 5);
+    var rotationMismatch = answerIds.length > 0 && answerIds.slice().sort().join(',') !==
+      rotationPlan.questionIds.slice().sort().join(',');
 
     var rows = sh.getDataRange().getValues();
     var foundRow = -1;
@@ -11947,7 +12698,11 @@ function saveWeeklyQuizSubmission(sub, actorRole) {
       score,
       answers ? JSON.stringify(answers) : '',
       "'" + String(sub.submittedAt || new Date(now).toISOString()),
-      Number(sub.createdAt) || now
+      Number(sub.createdAt) || now,
+      rotationPlan.expandedTopicCount,
+      rotationPlan.repeatedCount,
+      rotationPlan.remainingUnseenAfter,
+      sanitizeSheetText_(rotationPlan.reason || '', 500)
     ];
     if (foundRow > 0) {
       sh.getRange(foundRow, 1, 1, rowVals.length).setValues([rowVals]);
@@ -11958,10 +12713,15 @@ function saveWeeklyQuizSubmission(sub, actorRole) {
     return {
       ok: true,
       id: foundId,
+      team: team,
       correctCount: correctCount,
       totalQuestions: totalQuestions,
       score: score,
       verifiedScore: verifiedScore,
+      quizFeedback: quizFeedbackResult,
+      quizRotation: rotationPlan,
+      quizRotationMismatch: rotationMismatch,
+      quizLock: (function () { __currentQuizLockStatus_ = null; return quizLockStatusForSession_(session, ss); })(),
       weeklyQuizSubmissions: filterQuizSubmissionsForSession_(
         readWeeklyQuizSubmissionsFromSheet_(ss),
         session
@@ -11973,7 +12733,7 @@ function saveWeeklyQuizSubmission(sub, actorRole) {
 }
 
 function saveWeeklyQuizQuestion(q, actorRole) {
-  assertAdminActorRole_(actorRole);
+  var session = assertAdminActorRole_(actorRole);
   if (!q || typeof q !== 'object' || !q.id) {
     throw new Error('Data soal kuis tidak valid.');
   }
@@ -11983,33 +12743,59 @@ function saveWeeklyQuizQuestion(q, actorRole) {
     var ss = getSpreadsheet_();
     var sh = ensureWeeklyQuizQuestionsSheet_(ss);
     var now = Date.now();
+    var rows = sh.getDataRange().getValues();
+    var foundRow = -1;
+    var existingQuestionText = '';
+    for (var i = 1; i < rows.length; i++) {
+      if (stripLeadingQuote_(rows[i][0]) === String(q.id)) {
+        foundRow = i + 1;
+        existingQuestionText = String(rows[i][4] || '');
+        break;
+      }
+    }
+    // [Kuis 2027-01-02] Soal baru selalu DRAFT kecuali admin eksplisit
+    // mengirim status APPROVED (tombol Setujui). Update status/aktif saja
+    // (teks sama) tidak kena anti-duplikat agar soal warisan tetap bisa
+    // di-approve/reject/nonaktifkan.
+    var status = quizNormalizeStatusInput_(q.status, foundRow > 0 ? quizQuestionStatus_({ status: rows[foundRow - 1][10] }) : 'DRAFT');
+    var active = quizQuestionActive_(q);
+    var questionText = sanitizeSheetText_(q.question || '', 1000);
+    var textUnchanged = foundRow > 0 &&
+      quizNormalizeQuestionText_(questionText) === quizNormalizeQuestionText_(existingQuestionText);
+    if (!textUnchanged) {
+      var similar = quizFindSimilarQuestion_(ss, questionText, String(q.id));
+      if (similar) {
+        throw new Error(
+          'Soal ditolak anti-duplikat: sangat mirip soal ' + similar.source +
+          ' (' + similar.id + ', kemiripan ' + Math.round(similar.similarity * 100) + '%): "' +
+          String(similar.question || '').slice(0, 120) + '". Ubah redaksi/konsep soal lalu simpan lagi.'
+        );
+      }
+    }
+    var reviewed = status !== 'DRAFT' || q.status !== undefined;
     var rowVals = [
       "'" + String(q.id),
       Number(q.weekNumber) || 1,
       String(q.team || 'FMS') === 'BIOMEDIS' ? 'BIOMEDIS' : 'FMS',
       sanitizeSheetText_(q.topic || '', 160),
-      sanitizeSheetText_(q.question || '', 1000),
-      JSON.stringify(Array.isArray(q.options) ? q.options : []),
+      questionText,
+      JSON.stringify(Array.isArray(q.options) ? q.options.slice(0, 6) : []),
       Number(q.correctIndex) || 0,
-      sanitizeSheetText_(q.explanation || '', 1000),
+      sanitizeSheetText_(q.explanation || '', 4000),
       sanitizeSheetText_(q.createdBy || '', 120),
-      Number(q.createdAt) || now
+      Number(q.createdAt) || now,
+      status,
+      active ? 'TRUE' : 'FALSE',
+      reviewed ? sanitizeSheetText_(session.username || '', 120) : '',
+      reviewed ? now : ''
     ];
-    var rows = sh.getDataRange().getValues();
-    var foundRow = -1;
-    for (var i = 1; i < rows.length; i++) {
-      if (stripLeadingQuote_(rows[i][0]) === String(q.id)) {
-        foundRow = i + 1;
-        break;
-      }
-    }
     if (foundRow > 0) {
       sh.getRange(foundRow, 1, 1, rowVals.length).setValues([rowVals]);
     } else {
       sh.appendRow(rowVals);
     }
     SpreadsheetApp.flush();
-    return { ok: true, id: String(q.id), weeklyQuizQuestions: readWeeklyQuizQuestionsFromSheet_(ss) };
+    return { ok: true, id: String(q.id), status: status, active: active, weeklyQuizQuestions: readWeeklyQuizQuestionsFromSheet_(ss) };
   } finally {
     lock.releaseLock();
   }
@@ -12037,6 +12823,8 @@ function saveWeeklyQuizQuestionsBatch(questions, actorRole) {
     }
     var toAppend = [];
     var savedCount = 0;
+    var skippedDuplicates = [];
+    var batchSeenTexts = [];
     for (var j = 0; j < questions.length; j++) {
       var q = questions[j];
       if (!q || typeof q !== 'object' || !q.id || !q.question) continue;
@@ -12046,6 +12834,29 @@ function saveWeeklyQuizQuestionsBatch(questions, actorRole) {
       var opts = Array.isArray(q.options) ? q.options.slice(0, 6) : [];
       var cIdx = Number(q.correctIndex);
       if (isNaN(cIdx) || cIdx < 0 || cIdx >= opts.length) cIdx = 0;
+      // [Kuis 2027-01-02] Import massal (termasuk hasil Gemini tempel)
+      // selalu DRAFT menunggu approve admin, dan yang mirip bank
+      // bawaan/custom/batch ini sendiri dilewati + dilaporkan, tidak
+      // diam-diam diterbitkan.
+      var similarBatch = quizFindSimilarQuestion_(ss, q.question, qId);
+      var similarInBatch = null;
+      for (var bIdx = 0; bIdx < batchSeenTexts.length; bIdx++) {
+        if (quizQuestionSimilarity_(q.question, batchSeenTexts[bIdx]) >= 0.82) {
+          similarInBatch = batchSeenTexts[bIdx];
+          break;
+        }
+      }
+      if (similarBatch || similarInBatch) {
+        skippedDuplicates.push({
+          id: qId,
+          question: String(q.question || '').slice(0, 160),
+          similarTo: similarBatch ? similarBatch.id : 'batch-ini',
+          similarity: similarBatch ? similarBatch.similarity : 1
+        });
+        continue;
+      }
+      batchSeenTexts.push(String(q.question || ''));
+      var batchStatus = quizNormalizeStatusInput_(q.status, 'DRAFT');
       var rowVals = [
         "'" + qId,
         wk,
@@ -12054,9 +12865,13 @@ function saveWeeklyQuizQuestionsBatch(questions, actorRole) {
         sanitizeSheetText_(q.question || '', 1000),
         JSON.stringify(opts),
         cIdx,
-        sanitizeSheetText_(q.explanation || '', 1000),
+        sanitizeSheetText_(q.explanation || '', 4000),
         sanitizeSheetText_(q.createdBy || '', 120),
-        Number(q.createdAt) || now
+        Number(q.createdAt) || now,
+        batchStatus,
+        quizQuestionActive_(q) ? 'TRUE' : 'FALSE',
+        '',
+        ''
       ];
       if (rowById[qId]) {
         sh.getRange(rowById[qId], 1, 1, rowVals.length).setValues([rowVals]);
@@ -12067,10 +12882,15 @@ function saveWeeklyQuizQuestionsBatch(questions, actorRole) {
       savedCount++;
     }
     if (toAppend.length > 0) {
-      sh.getRange(sh.getLastRow() + 1, 1, toAppend.length, 10).setValues(toAppend);
+      sh.getRange(sh.getLastRow() + 1, 1, toAppend.length, toAppend[0].length).setValues(toAppend);
     }
     SpreadsheetApp.flush();
-    return { ok: true, count: savedCount, weeklyQuizQuestions: readWeeklyQuizQuestionsFromSheet_(ss) };
+    return {
+      ok: true,
+      count: savedCount,
+      skippedDuplicates: skippedDuplicates,
+      weeklyQuizQuestions: readWeeklyQuizQuestionsFromSheet_(ss)
+    };
   } finally {
     lock.releaseLock();
   }
@@ -15322,12 +16142,30 @@ function generateWeeklyQuizQuestionsWithAi(weekNumber, team, count, actorRole) {
   var nCount = Math.max(3, Math.min(10, Number(count) || 5));
   var topic = (QUIZ_TOPICS_BY_TEAM_[tm] && QUIZ_TOPICS_BY_TEAM_[tm][wk]) || 'Operasional FMS Rumah Sakit';
 
+  // [Kuis 2027-01-02] Prompt AI: pembahasan detail 4-6 kalimat + daftar
+  // soal yang sudah ada (bawaan + custom) untuk anti-duplikat. Hasil AI
+  // selalu disimpan DRAFT menunggu approve admin, tidak auto-publish.
+  var existingForPrompt = [];
+  try {
+    var ssPrompt = getSpreadsheet_();
+    BUILTIN_WEEKLY_QUESTION_TUPLES_.forEach(function (t) { existingForPrompt.push(String(t[0] || '')); });
+    readWeeklyQuizQuestionsFromSheet_(ssPrompt).forEach(function (q) { existingForPrompt.push(String(q.question || '')); });
+  } catch (ePrompt) {}
+  var existingListText = existingForPrompt
+    .filter(Boolean)
+    .slice(0, 220)
+    .map(function (t) { return '- ' + t.slice(0, 180); })
+    .join('\n');
   var prompt = [
     'Buat tepat ' + nCount + ' soal pilihan ganda baru dalam Bahasa Indonesia untuk pelatihan teknisi rumah sakit.',
     'Tim: ' + tm + ' | Minggu ke-' + wk + ' | Topik: ' + topic + '.',
     'Format WAJIB berupa JSON Array murni tanpa markdown/backtick, masing-masing objek berisi:',
-    '{"question":"pertanyaan jelas","options":["pilihan A","pilihan B","pilihan C","pilihan D"],"correctIndex":0,"explanation":"penjelasan singkat 1 kalimat"}',
-    'Pastikan correctIndex adalah angka 0..3 yang sesuai dengan jawaban paling tepat, dan setiap soal berbeda serta praktis untuk teknisi lapangan.'
+    '{"question":"pertanyaan jelas","options":["pilihan A","pilihan B","pilihan C","pilihan D"],"correctIndex":0,"explanation":"pembahasan detail 4-6 kalimat"}',
+    'Pembahasan WAJIB 4-6 kalimat: kenapa jawaban benar, kenapa pilihan lain salah, langkah aman di lapangan, dan rujukan umum standar/SPO/manual pabrikan TANPA mengarang nomor SPO/standar yang tidak pasti.',
+    'Pilihan salah harus masuk akal (kesalahan lapangan nyata) dan panjangnya seimbang dengan jawaban benar, jangan membuat kunci mudah ditebak karena paling panjang.',
+    'correctIndex adalah angka 0..3 yang sesuai jawaban paling tepat; variasikan posisinya.',
+    'DILARANG membuat soal yang sama/mirip konsep dan redaksinya dengan daftar soal yang sudah ada berikut ini:',
+    existingListText || '- (belum ada)'
   ].join('\n');
 
   var res = callGeminiRaw_(
@@ -15335,7 +16173,7 @@ function generateWeeklyQuizQuestionsWithAi(weekNumber, team, count, actorRole) {
     aiCfg.model,
     'Anda adalah pembuat soal ujian teknis rumah sakit. Balas HANYA dengan JSON Array valid.',
     [{ role: 'user', parts: [{ text: prompt }] }],
-    1600
+    4096
   );
   if (!res.ok) {
     return { ok: false, error: res.error || 'Gagal menghubungi Gemini.' };
@@ -15358,22 +16196,26 @@ function generateWeeklyQuizQuestionsWithAi(weekNumber, team, count, actorRole) {
   var lock = LockService.getScriptLock();
   lock.waitLock(20000);
   var added = 0;
+  var skippedDuplicatesAi = 0;
   try {
     var ss = getSpreadsheet_();
     var sh = ensureWeeklyQuizQuestionsSheet_(ss);
-    var existing = readWeeklyQuizQuestionsFromSheet_(ss);
-    var existingTexts = {};
-    existing.forEach(function (q) {
-      existingTexts[String(q.question || '').trim().toLowerCase()] = true;
-    });
-
     var nowTs = Date.now();
+    var aiSeenTexts = [];
     for (var i = 0; i < parsed.length; i++) {
       var item = parsed[i];
       if (!item || !item.question || !Array.isArray(item.options) || item.options.length < 4) continue;
       var qText = String(item.question).trim();
-      if (existingTexts[qText.toLowerCase()]) continue;
-      existingTexts[qText.toLowerCase()] = true;
+      // Anti-duplikat server terhadap bawaan + custom + sesama hasil AI.
+      var similarAi = quizFindSimilarQuestion_(ss, qText, '');
+      var dupInAiBatch = aiSeenTexts.some(function (t) {
+        return quizQuestionSimilarity_(qText, t) >= 0.82;
+      });
+      if (similarAi || dupInAiBatch) {
+        skippedDuplicatesAi++;
+        continue;
+      }
+      aiSeenTexts.push(qText);
       var opts = item.options.slice(0, 4).map(function (o) { return String(o || '').trim(); });
       var cIdx = Number(item.correctIndex);
       if (!isFinite(cIdx) || cIdx < 0 || cIdx > 3) cIdx = 0;
@@ -15383,12 +16225,16 @@ function generateWeeklyQuizQuestionsWithAi(weekNumber, team, count, actorRole) {
         wk,
         tm,
         topic,
-        qText,
+        sanitizeSheetText_(qText, 1000),
         JSON.stringify(opts),
         cIdx,
-        String(item.explanation || 'Sesuai standar operasional FMS MHKN.').trim(),
+        sanitizeSheetText_(item.explanation || '', 4000),
         'AI-Gemini',
-        nowTs
+        nowTs,
+        'DRAFT',
+        'TRUE',
+        '',
+        ''
       ]);
       added++;
     }
@@ -15400,10 +16246,15 @@ function generateWeeklyQuizQuestionsWithAi(weekNumber, team, count, actorRole) {
   return {
     ok: true,
     added: added,
+    skippedDuplicates: skippedDuplicatesAi,
+    status: 'DRAFT',
     team: tm,
     weekNumber: wk,
     topic: topic,
-    message: 'Berhasil membuat ' + added + ' soal baru untuk ' + tm + ' (Minggu ' + wk + ').'
+    message:
+      'Berhasil membuat ' + added + ' soal DRAFT untuk ' + tm + ' (Minggu ' + wk + ')' +
+      (skippedDuplicatesAi > 0 ? ', ' + skippedDuplicatesAi + ' soal mirip/duplikat dilewati' : '') +
+      '. Soal DRAFT menunggu approve admin di Bank Soal sebelum tayang ke peserta.'
   };
 }
 
@@ -15432,7 +16283,7 @@ function setupWeeklyQuizAutoTrigger(actorRole) {
     .atHour(6)
     .inTimezone(APP_TIMEZONE_)
     .create();
-  return { ok: true, message: 'Auto-generate soal Kuis Mingguan aktif (setiap Senin 06:00 WIB).' };
+  return { ok: true, message: 'Auto-generate DRAFT soal Kuis Mingguan aktif (setiap Senin 06:00 WIB); hasil AI menunggu approve admin sebelum tayang.' };
 }
 
 function removeWeeklyQuizAutoTrigger(actorRole) {

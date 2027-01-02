@@ -61,6 +61,15 @@ const SystemOpsPanel: React.FC<SystemOpsPanelProps> = ({ onClose, onRefreshBmkg 
   const [busyAction, setBusyAction] = useState<string>('');
   const [notice, setNotice] = useState<{ kind: 'ok' | 'error' | 'info'; text: string } | null>(null);
   const [apiUrlInput, setApiUrlInput] = useState<string>(getGasApiUrl());
+  // [Kuis 2027-01-02] Lock aman kuis: default NONAKTIF sampai admin
+  // menyalakan setelah soal diperbaiki.
+  const [quizLockCfg, setQuizLockCfg] = useState<{
+    enabled: boolean;
+    lockStartsAt: string;
+    graceDays: number;
+    updatedBy?: string;
+    updatedAt?: string;
+  }>({ enabled: false, lockStartsAt: '', graceDays: 0 });
 
   const loadStatus = async () => {
     setLoading(true);
@@ -72,6 +81,12 @@ const SystemOpsPanel: React.FC<SystemOpsPanelProps> = ({ onClose, onRefreshBmkg 
           ...DEFAULT_EMAIL_CFG,
           ...res.dailyEmail,
         });
+      }
+      try {
+        const lockRes = await callGas<{ ok: boolean; config?: typeof quizLockCfg }>('getQuizLockConfig');
+        if (lockRes?.config) setQuizLockCfg({ ...lockRes.config });
+      } catch {
+        // Backend lama belum punya lock kuis; biarkan default nonaktif.
       }
       if (res?.aiAgent) {
         setAiCfg({
@@ -468,6 +483,28 @@ const SystemOpsPanel: React.FC<SystemOpsPanelProps> = ({ onClose, onRefreshBmkg 
     }
   };
 
+  const handleSaveQuizLock = async () => {
+    setBusyAction('quiz-lock');
+    try {
+      const res = await callGas<{ ok: boolean; config?: typeof quizLockCfg }>('saveQuizLockConfig', {
+        enabled: quizLockCfg.enabled,
+        lockStartsAt: quizLockCfg.lockStartsAt ? new Date(quizLockCfg.lockStartsAt).toISOString() : '',
+        graceDays: Math.max(0, Math.min(30, Number(quizLockCfg.graceDays) || 0)),
+      });
+      if (res?.config) setQuizLockCfg({ ...res.config });
+      setNotice({
+        kind: 'ok',
+        text: quizLockCfg.enabled
+          ? 'Lock Kuis Mingguan diaktifkan sesuai tanggal mulai + masa tenggang. Teknisi yang belum selesai hanya bisa membuka Kuis, Laporan, dan Tiket Portal.'
+          : 'Lock Kuis Mingguan dinonaktifkan. Semua menu terbuka seperti biasa.',
+      });
+    } catch (err) {
+      setNotice({ kind: 'error', text: err instanceof Error ? err.message : 'Gagal menyimpan konfigurasi lock kuis.' });
+    } finally {
+      setBusyAction('');
+    }
+  };
+
   const handleToggleQuizAutoTrigger = async () => {
     const enabled = Boolean(status?.triggers?.weeklyQuizAuto);
     setBusyAction('quiz-trigger');
@@ -703,8 +740,8 @@ const SystemOpsPanel: React.FC<SystemOpsPanelProps> = ({ onClose, onRefreshBmkg 
               {busyAction === 'quiz-trigger'
                 ? 'Menyimpan...'
                 : status?.triggers?.weeklyQuizAuto
-                  ? 'Matikan Kuis AI Senin 06:00'
-                  : 'Aktifkan Kuis AI Tiap Senin 06:00'}
+                  ? 'Matikan Draft Kuis AI Senin 06:00'
+                  : 'Aktifkan Draft Kuis AI Senin 06:00'}
             </button>
             <button
               type="button"
@@ -712,7 +749,7 @@ const SystemOpsPanel: React.FC<SystemOpsPanelProps> = ({ onClose, onRefreshBmkg 
               disabled={Boolean(busyAction) || !aiCfg.hasApiKey}
               onClick={() => void handleGenerateQuizNow('FMS', Math.min(4, Math.ceil(new Date().getDate() / 7)))}
             >
-              {busyAction === 'quiz-gen-FMS' ? 'Membuat Soal...' : 'Generate 5 Soal FMS'}
+              {busyAction === 'quiz-gen-FMS' ? 'Membuat Soal...' : 'Generate 5 Draft Soal FMS'}
             </button>
             <button
               type="button"
@@ -720,8 +757,65 @@ const SystemOpsPanel: React.FC<SystemOpsPanelProps> = ({ onClose, onRefreshBmkg 
               disabled={Boolean(busyAction) || !aiCfg.hasApiKey}
               onClick={() => void handleGenerateQuizNow('BIOMEDIS', Math.min(4, Math.ceil(new Date().getDate() / 7)))}
             >
-              {busyAction === 'quiz-gen-BIOMEDIS' ? 'Membuat Soal...' : 'Generate 5 Soal Biomedis'}
+              {busyAction === 'quiz-gen-BIOMEDIS' ? 'Membuat Soal...' : 'Generate 5 Draft Soal Biomedis'}
             </button>
+          </div>
+        </div>
+
+        <div className="fms-ops-email-card">
+          <div className="fms-ops-email-head">
+            <div>
+              <h3>Lock Aman Kuis Mingguan (Khusus Admin)</h3>
+              <p>
+                Default <strong>nonaktif</strong>. Nyalakan hanya setelah bank soal diperbaiki. Teknisi non-admin
+                wajib menyelesaikan kuis minggu berjalan sebelum menu lain dibuka; menu Laporan dan Tiket Portal
+                tetap bisa dipakai untuk keadaan darurat. Admin bebas lock.
+              </p>
+            </div>
+            <span className={`fms-ops-pill ${quizLockCfg.enabled ? 'on' : 'off'}`}>
+              {quizLockCfg.enabled ? 'Lock Aktif' : 'Lock Nonaktif'}
+            </span>
+          </div>
+          <label style={{ display: 'flex', gap: 8, alignItems: 'center', marginTop: 10 }}>
+            <input
+              type="checkbox"
+              checked={quizLockCfg.enabled}
+              onChange={(e) => setQuizLockCfg((prev) => ({ ...prev, enabled: e.target.checked }))}
+            />
+            <span>Aktifkan lock kuis mingguan</span>
+          </label>
+          <div className="fms-ops-actions-row" style={{ marginTop: 10 }}>
+            <label>
+              Mulai lock (tanggal/jam)
+              <input
+                type="datetime-local"
+                value={quizLockCfg.lockStartsAt ? quizLockCfg.lockStartsAt.slice(0, 16) : ''}
+                onChange={(e) => setQuizLockCfg((prev) => ({ ...prev, lockStartsAt: e.target.value }))}
+              />
+            </label>
+            <label>
+              Masa tenggang (hari)
+              <input
+                type="number"
+                min={0}
+                max={30}
+                value={quizLockCfg.graceDays}
+                onChange={(e) => setQuizLockCfg((prev) => ({ ...prev, graceDays: Number(e.target.value) || 0 }))}
+              />
+            </label>
+            <button
+              type="button"
+              className="fms-btn-secondary"
+              disabled={Boolean(busyAction)}
+              onClick={() => void handleSaveQuizLock()}
+            >
+              {busyAction === 'quiz-lock' ? 'Menyimpan...' : 'Simpan Konfigurasi Lock'}
+            </button>
+          </div>
+          <div className="fms-ops-email-meta" style={{ marginTop: 6 }}>
+            Selama masa tenggang menu tetap terbuka dengan pengingat. Sesudahnya teknisi yang belum selesai
+            diarahkan ke Kuis Mingguan. Perubahan tercatat di audit log.
+            {quizLockCfg.updatedBy ? ` Terakhir diubah oleh ${quizLockCfg.updatedBy}.` : ''}
           </div>
         </div>
 

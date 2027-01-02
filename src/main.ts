@@ -292,7 +292,14 @@ async function hydrateBootstrapGlobals(): Promise<void> {
   }
 
   if (quizRes.status === 'fulfilled' && Array.isArray(quizRes.value)) {
-    fmsWin.__FMS_BUILTIN_QUIZ__ = quizRes.value;
+    // [Kuis 2027-01-02] Kunci+pembahasan bawaan tidak boleh sampai ke
+    // browser sebelum submit, termasuk bila cache lama masih memuat tuple
+    // penuh. Server mengirim feedback setelah submit.
+    fmsWin.__FMS_BUILTIN_QUIZ__ = quizRes.value.map((tuple: unknown) =>
+      Array.isArray(tuple)
+        ? [tuple[0], tuple[1], tuple[2], tuple[3], tuple[4], null, '', tuple[7] !== false]
+        : tuple
+    );
   } else {
     fmsWin.__FMS_BUILTIN_QUIZ__ = [];
   }

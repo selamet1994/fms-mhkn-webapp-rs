@@ -9,7 +9,7 @@ const legacy = fs.readFileSync(path.join(__dirname, '..', 'public', 'legacy', 'a
 // Segmen definisi menu utama (array `fe` di komponen header $p).
 const menuStart = legacy.indexOf('fe=(0,N.useMemo)(()=>[{id:`home`');
 assert.ok(menuStart >= 0, 'definisi menu utama fe tidak ditemukan');
-const menuEnd = legacy.indexOf('],[e,r,h,i,o,s,a,c,l,u,d,f,p,m])', menuStart);
+const menuEnd = legacy.indexOf('],[e,r,h,i,o,s,a,c,l,u,d,f,p,m,g])', menuStart);
 assert.ok(menuEnd > menuStart, 'akhir definisi menu fe tidak ditemukan');
 const menu = legacy.slice(menuStart, menuEnd);
 
@@ -92,6 +92,7 @@ check('badge angka tetap dari data (bukan angka pratinjau statis)', () => {
   assert.ok(/Tiket Portal`.{0,220}?badge:p/.test(menu), 'badge Tiket Portal harus dari portalTicketsCount (p)');
   assert.ok(/Inventaris Medis`.{0,220}?badge:o/.test(menu), 'badge Inventaris Medis harus dari biomedisCount (o)');
   assert.ok(/Complain & Repair`.{0,220}?badge:s/.test(menu), 'badge Complain & Repair harus dari biomedisOpenRepairs (s)');
+  assert.ok(menu.includes('notif-quiz-admin-draft') && menu.includes('badgeCount'), 'badge Kuis Mingguan harus dari jumlah draft menunggu approve admin');
 });
 
 check('desktop dan drawer HP memakai array urutan yang sama', () => {
