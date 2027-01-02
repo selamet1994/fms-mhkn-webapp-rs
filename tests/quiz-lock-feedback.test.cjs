@@ -308,16 +308,23 @@ check('mock status server: belum kuis terkunci, sudah kuis terbuka, admin bebas,
   assert.strictEqual(st.locked, true, 'belum kuis terkunci');
   assert.strictEqual(st.team, 'FMS');
 
-  subs = [{ username: 'budi', weekKey, team: 'FMS' }];
+  // Submit periode berjalan SEBELUM lock diaktifkan tetap diakui selesai:
+  // tidak dikunci dan tidak diminta mengulang pada periode yang sama.
+  subs = [{ username: 'budi', weekKey, team: 'FMS', submittedAt: new Date(Date.now() - 86400000).toISOString() }];
   st = status({ username: 'budi', role: 'USER' });
-  assert.strictEqual(st.locked, false, 'sudah kuis terbuka');
+  assert.strictEqual(st.locked, false, 'submit sebelum aktivasi tidak dikunci lagi');
   assert.strictEqual(st.state, 'completed');
+  assert.strictEqual(st.completed, true);
 
   // Submission tim lain tidak membuka lock tim profil.
   subs = [{ username: 'bio1', weekKey, team: 'FMS' }];
   st = status({ username: 'bio1', role: 'USER' });
   assert.strictEqual(st.locked, true, 'skor tim lain tidak dihitung');
   assert.strictEqual(st.team, 'BIOMEDIS');
+
+  subs = [{ username: 'budi', weekKey: '2026-12-W4', team: 'FMS', submittedAt: new Date(Date.now() - 7 * 86400000).toISOString() }];
+  st = status({ username: 'budi', role: 'USER' });
+  assert.strictEqual(st.locked, true, 'submit periode lama tidak membuka periode berikutnya');
 
   st = status({ username: 'admin', role: 'ADMIN' });
   assert.strictEqual(st.locked, false, 'admin bebas');
