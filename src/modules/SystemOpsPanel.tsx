@@ -70,6 +70,12 @@ const SystemOpsPanel: React.FC<SystemOpsPanelProps> = ({ onClose, onRefreshBmkg 
     updatedBy?: string;
     updatedAt?: string;
   }>({ enabled: false, lockStartsAt: '', graceDays: 0 });
+  const [quizAdminReminder, setQuizAdminReminder] = useState<{
+    draftTotal: number;
+    needsReview?: boolean;
+    poolLow?: boolean;
+    teams?: Record<string, { draftTotal?: number; activeTotal?: number; poolLow?: boolean }>;
+  } | null>(null);
 
   const loadStatus = async () => {
     setLoading(true);
@@ -87,6 +93,14 @@ const SystemOpsPanel: React.FC<SystemOpsPanelProps> = ({ onClose, onRefreshBmkg 
         if (lockRes?.config) setQuizLockCfg({ ...lockRes.config });
       } catch {
         // Backend lama belum punya lock kuis; biarkan default nonaktif.
+      }
+      try {
+        const reminderRes = await callGas<{ ok: boolean; reminder?: typeof quizAdminReminder }>(
+          'getQuizAdminReminder'
+        );
+        if (reminderRes?.reminder) setQuizAdminReminder(reminderRes.reminder);
+      } catch {
+        // Pengingat approve bersifat tambahan; kegagalannya tidak memblokir panel.
       }
       if (res?.aiAgent) {
         setAiCfg({
@@ -812,6 +826,16 @@ const SystemOpsPanel: React.FC<SystemOpsPanelProps> = ({ onClose, onRefreshBmkg 
               {busyAction === 'quiz-lock' ? 'Menyimpan...' : 'Simpan Konfigurasi Lock'}
             </button>
           </div>
+          {quizAdminReminder && (
+            <div className="fms-ops-email-meta" style={{ marginTop: 10 }}>
+              <strong>Pengingat approve kuis:</strong> {quizAdminReminder.draftTotal} soal draft menunggu
+              approve admin (FMS {quizAdminReminder.teams?.FMS?.draftTotal ?? 0}, Biomedis{' '}
+              {quizAdminReminder.teams?.BIOMEDIS?.draftTotal ?? 0}). Pool aktif FMS{' '}
+              {quizAdminReminder.teams?.FMS?.activeTotal ?? '-'} soal, Biomedis{' '}
+              {quizAdminReminder.teams?.BIOMEDIS?.activeTotal ?? '-'} soal.
+              {quizAdminReminder.poolLow ? ' Pool soal hampir habis, segera approve soal layak.' : ''}
+            </div>
+          )}
           <div className="fms-ops-email-meta" style={{ marginTop: 6 }}>
             Selama masa tenggang menu tetap terbuka dengan pengingat. Sesudahnya teknisi yang belum selesai
             diarahkan ke Kuis Mingguan. Perubahan tercatat di audit log.
