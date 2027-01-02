@@ -1,5 +1,6 @@
 /* © 2026 Selamet Efendi MHKN. Hak cipta dilindungi. Dilarang menghapus, mengubah, atau mengklaim kepemilikan tanpa izin pembuat. Pembuat: Selamet Efendi MHKN. */
-const CACHE_NAME = 'fms-mhkn-shell-v92-kuis-huruf-pembahasan';
+const CACHE_NAME = 'fms-mhkn-shell-v93-kuis-semua-akun-lock-timeout';
+const CACHE_PREFIX = 'fms-mhkn-shell-';
 const PRECACHE_URLS = [
   './',
   './index.html',
@@ -19,7 +20,19 @@ self.addEventListener('install', (event) => {
     caches
       .open(CACHE_NAME)
       .then(async (cache) => {
-        await cache.addAll(PRECACHE_URLS);
+        // Satu aset non-kritis 404 tidak boleh menggagalkan update shell.
+        // Index + bundle legacy tetap wajib; kegagalannya menggagalkan install
+        // agar klien tidak pindah ke shell setengah jadi.
+        const critical = ['./index.html', './legacy/app.js', './legacy/app.css'];
+        await Promise.all(
+          PRECACHE_URLS.map(async (url) => {
+            try {
+              await cache.add(url);
+            } catch (err) {
+              if (critical.includes(url)) throw err;
+            }
+          })
+        );
         try {
           const htmlRes = await cache.match('./index.html');
           if (htmlRes) {
@@ -46,7 +59,9 @@ self.addEventListener('activate', (event) => {
       .keys()
       .then((keys) =>
         Promise.all(
-          keys.filter((key) => key !== CACHE_NAME).map((key) => caches.delete(key))
+          keys
+            .filter((key) => key.startsWith(CACHE_PREFIX) && key !== CACHE_NAME)
+            .map((key) => caches.delete(key))
         )
       )
       .then(() => self.clients.claim())
@@ -74,8 +89,10 @@ self.addEventListener('fetch', (event) => {
     event.respondWith(
       fetch(req, { cache: 'no-cache' })
         .then((res) => {
-          const copy = res.clone();
-          caches.open(CACHE_NAME).then((cache) => cache.put('./index.html', copy));
+          if (res && res.ok) {
+            const copy = res.clone();
+            event.waitUntil(caches.open(CACHE_NAME).then((cache) => cache.put('./index.html', copy)));
+          }
           return res;
         })
         .catch(() => caches.match('./index.html') || caches.match('./'))
@@ -96,11 +113,28 @@ self.addEventListener('fetch', (event) => {
           fetch(req).then((networkRes) => {
             if (networkRes && networkRes.status === 200) {
               const copy = networkRes.clone();
-              caches.open(CACHE_NAME).then((cache) => cache.put(req, copy));
+              event.waitUntil(caches.open(CACHE_NAME).then((cache) => cache.put(req, copy)));
             }
             return networkRes;
           })
       )
+    );
+    return;
+  }
+
+  // Bank soal bawaan: network-first agar perubahan isi tidak menunggu
+  // kunjungan berikutnya; cache hanya fallback offline.
+  if (url.pathname.endsWith('/legacy/builtin-quiz.json')) {
+    event.respondWith(
+      fetch(req, { cache: 'no-cache' })
+        .then((networkRes) => {
+          if (networkRes && networkRes.status === 200) {
+            const copy = networkRes.clone();
+            event.waitUntil(caches.open(CACHE_NAME).then((cache) => cache.put(req, copy)));
+          }
+          return networkRes;
+        })
+        .catch(() => caches.match(req))
     );
     return;
   }
@@ -112,7 +146,7 @@ self.addEventListener('fetch', (event) => {
         .then((networkRes) => {
           if (networkRes && networkRes.status === 200) {
             const copy = networkRes.clone();
-            caches.open(CACHE_NAME).then((cache) => cache.put(req, copy));
+            event.waitUntil(caches.open(CACHE_NAME).then((cache) => cache.put(req, copy)));
           }
           return networkRes;
         })

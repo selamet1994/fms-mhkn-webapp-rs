@@ -1,10 +1,10 @@
 /**
  * FMS Mayapada Hospital Kuningan (FMS MHKN) Backend Script — Hybrid REST API Edition
- * Versi Terbaru: Rev.35 (Kuis Mingguan: huruf pembahasan mengikuti label opsi tampil peserta, lock aman nonaktif)
+ * Versi Terbaru: Rev.36 (Kuis Mingguan semua akun: tim sumber tunggal, submit anti-umpan-balik, lock fail-open aman, lock tetap nonaktif)
  * Catatan: 100% kompatibel dengan 5 file Spreadsheet & folder Google Drive yang sudah ada (tanpa migrasi data).
  */
 const APP_TIMEZONE_ = 'Asia/Jakarta';
-const BACKEND_API_VERSION_ = 'Rev.35';
+const BACKEND_API_VERSION_ = 'Rev.36';
 // Set ke true jika dokumen sensitif (SPO, As-Built Drawing, Berita Acara Vendor) ingin dibatasi privat (tidak ANYONE_WITH_LINK).
 const SENSITIVE_DOC_PRIVATE_MODE = false;
 const BACKUP_DRIVE_ROOT_NAME = 'Backup_FMS_MHKN';
@@ -1301,13 +1301,14 @@ function filterQuizSubmissionsForSession_(list, verifiedSession, ss) {
   // yang dihitung ulang server dari answers tersimpan, agar pembahasan tetap
   // tampil setelah muat ulang. Submission orang lain tidak diberi kunci.
   function withOwnFeedback(item) {
-    if (!ss || !ownUser) return item;
-    if (String(item.username || '').trim().toLowerCase() !== ownUser) return item;
-    if (!item.answers || typeof item.answers !== 'object') return item;
     var copy = {};
     for (var k in item) {
       if (Object.prototype.hasOwnProperty.call(item, k)) copy[k] = item[k];
     }
+    delete copy.feedbackSnapshot;
+    if (!ss || !ownUser) return copy;
+    if (String(item.username || '').trim().toLowerCase() !== ownUser) return copy;
+    if (!item.answers || typeof item.answers !== 'object') return copy;
     copy.quizFeedback = quizFeedbackForSubmission_(ss, item);
     return copy;
   }
@@ -8276,7 +8277,6 @@ function handleRpcPost_(payload) {
     var lockGateStatus = quizLockStatusForSession_(verified);
     if (lockGateStatus.locked) {
       __currentRpcSession_ = null;
-      __currentQuizLockStatus_ = null;
       __isHttpCall_ = false;
       return jsonResponse_({
         ok: false,
@@ -8305,7 +8305,6 @@ function handleRpcPost_(payload) {
     return jsonResponse_({ ok: false, authError: isAuthErr, quizLock: msg.indexOf('KUIS_LOCKED') !== -1, error: msg });
   } finally {
     __currentRpcSession_ = null;
-    __currentQuizLockStatus_ = null;
     __isHttpCall_ = false;
   }
 }
@@ -11697,6 +11696,29 @@ function quizNormalizeStatusInput_(raw, fallback) {
   return fallback;
 }
 
+function quizNormalizeTeam_(raw) {
+  return String(raw || '').trim().toUpperCase() === 'BIOMEDIS' ? 'BIOMEDIS' : 'FMS';
+}
+
+function quizClampWeekNumber_(raw) {
+  var n = Math.round(Number(raw) || 1);
+  return Math.max(1, Math.min(4, n));
+}
+
+function quizValidWeekKey_(raw) {
+  var m = String(raw || '').trim().match(/^(\d{4})-(0[1-9]|1[0-2])-W([1-4])$/);
+  return m ? (m[1] + '-' + m[2] + '-W' + m[3]) : '';
+}
+
+function quizAnswersEqual_(a, b) {
+  var left = a && typeof a === 'object' && !Array.isArray(a) ? a : {};
+  var right = b && typeof b === 'object' && !Array.isArray(b) ? b : {};
+  var lk = Object.keys(left).sort();
+  var rk = Object.keys(right).sort();
+  if (lk.join(',') !== rk.join(',')) return false;
+  return lk.every(function (k) { return Number(left[k]) === Number(right[k]); });
+}
+
 // Pemetaan profil akun -> tim kuis. Keputusan Selamet Efendi 2027-01-02:
 // teknisi umum aktif tetap masuk pool FMS umum, tidak perlu tim khusus.
 // Field tim eksplisit menang atas jabatan. Profil kosong/belum jelas dan
@@ -11707,7 +11729,7 @@ function quizTeamForProfile_(tim, jabatan) {
     return (' ' + String(value || '') + ' ').toUpperCase().replace(/[^A-Z0-9]+/g, ' ');
   };
   var isBio = function (text) {
-    return / (BIOMEDIS|ELEKTROMEDIS|BIOMEDICAL|ALKES) /.test(text) ||
+    return / (BIOMEDIS|BIOMEDIK|ELEKTROMEDIS|ELEKTROMEDIK|BIOMEDICAL|ALKES) /.test(text) ||
       text.indexOf(' ALAT KESEHATAN ') !== -1;
   };
   var isFms = function (text) {
@@ -11715,7 +11737,9 @@ function quizTeamForProfile_(tim, jabatan) {
       text.indexOf(' FACILITY ') !== -1;
   };
   var timText = norm(tim);
-  if (isBio(timText) && !isFms(timText)) return 'BIOMEDIS';
+  // Token Biomedis pada field tim adalah penanda paling spesifik; tim
+  // gabungan seperti "FMS BIOMEDIS" tidak boleh diam-diam masuk pool FMS.
+  if (isBio(timText)) return 'BIOMEDIS';
   if (isFms(timText)) return 'FMS';
   var jabatanText = norm(jabatan);
   if (isBio(jabatanText) && !isFms(jabatanText)) return 'BIOMEDIS';
@@ -11863,7 +11887,8 @@ function ensureWeeklyQuizSubmissionsSheet_(ss) {
   var headers = [
     'id', 'weekKey', 'month', 'weekNumber', 'team', 'username', 'nama', 'nik',
     'timUnit', 'correctCount', 'totalQuestions', 'score', 'answersJson', 'submittedAt', 'createdAt',
-    'rotationExpandedTopic', 'rotationRepeatedCount', 'rotationRemainingUnseen', 'rotationReason'
+    'rotationExpandedTopic', 'rotationRepeatedCount', 'rotationRemainingUnseen', 'rotationReason',
+    'feedbackJson'
   ];
   var sh = ss.getSheetByName(WEEKLY_QUIZ_SUBMISSIONS_SHEET_NAME);
   if (!sh) {
@@ -11917,12 +11942,21 @@ function readWeeklyQuizSubmissionsFromSheet_(ss) {
         answersObj = undefined;
       }
     }
+    var feedbackSnapshot = undefined;
+    if (r[19]) {
+      try {
+        var parsedFeedback = JSON.parse(String(r[19]));
+        if (Array.isArray(parsedFeedback)) feedbackSnapshot = parsedFeedback;
+      } catch (e) {
+        feedbackSnapshot = undefined;
+      }
+    }
     list.push({
       id: id,
       weekKey: stripLeadingQuote_(r[1]),
       month: stripLeadingQuote_(r[2]),
-      weekNumber: Number(r[3]) || 1,
-      team: String(r[4] || 'FMS') === 'BIOMEDIS' ? 'BIOMEDIS' : 'FMS',
+      weekNumber: quizClampWeekNumber_(r[3]),
+      team: quizNormalizeTeam_(r[4]),
       username: stripLeadingQuote_(r[5]).toLowerCase(),
       nama: String(r[6] || '').trim(),
       nik: stripLeadingQuote_(r[7]) || undefined,
@@ -11936,7 +11970,8 @@ function readWeeklyQuizSubmissionsFromSheet_(ss) {
       rotationExpandedTopic: Number(r[15]) || 0,
       rotationRepeatedCount: Number(r[16]) || 0,
       rotationRemainingUnseen: r[17] === '' || r[17] === undefined ? undefined : Number(r[17]),
-      rotationReason: String(r[18] || '').trim() || undefined
+      rotationReason: String(r[18] || '').trim() || undefined,
+      feedbackSnapshot: feedbackSnapshot
     });
   }
   list.sort(function(a, b) { return (b.createdAt || 0) - (a.createdAt || 0); });
@@ -11963,8 +11998,8 @@ function readWeeklyQuizQuestionsFromSheet_(ss) {
     }
     list.push({
       id: id,
-      weekNumber: Number(r[1]) || 1,
-      team: String(r[2] || 'FMS') === 'BIOMEDIS' ? 'BIOMEDIS' : 'FMS',
+      weekNumber: quizClampWeekNumber_(r[1]),
+      team: quizNormalizeTeam_(r[2]),
       topic: String(r[3] || '').trim(),
       question: qText,
       options: options,
@@ -12016,8 +12051,8 @@ function quizRotationCatalog_(ss) {
     seen[String(q.id)] = true;
     catalog.push({
       id: String(q.id),
-      team: q.team === 'BIOMEDIS' ? 'BIOMEDIS' : 'FMS',
-      weekNumber: Number(q.weekNumber) || 1,
+      team: quizNormalizeTeam_(q.team),
+      weekNumber: quizClampWeekNumber_(q.weekNumber),
       source: 'custom'
     });
   }
@@ -12029,7 +12064,7 @@ function quizRotationHistory_(submissions, username, team, weekKey) {
   var history = {};
   (Array.isArray(submissions) ? submissions : []).forEach(function (sub) {
     if (!sub || String(sub.username || '').trim().toLowerCase() !== user) return;
-    if ((sub.team === 'BIOMEDIS' ? 'BIOMEDIS' : 'FMS') !== team) return;
+    if (quizNormalizeTeam_(sub.team) !== quizNormalizeTeam_(team)) return;
     // Hanya periode sebelum periode target: paket periode berjalan stabil
     // walau peserta sudah submit, dan pratinjau periode lama tidak
     // tercemar riwayat sesudahnya. weekKey YYYY-MM-Wn terurut leksikografis.
@@ -12048,18 +12083,18 @@ function quizRotationHistory_(submissions, username, team, weekKey) {
 
 function quizRotationSelect_(catalog, history, options) {
   var opts = options || {};
-  var team = opts.team === 'BIOMEDIS' ? 'BIOMEDIS' : 'FMS';
-  var weekNumber = [1, 2, 3, 4].indexOf(Number(opts.weekNumber)) !== -1 ? Number(opts.weekNumber) : 1;
+  var team = quizNormalizeTeam_(opts.team);
+  var weekNumber = quizClampWeekNumber_(opts.weekNumber);
   var weekKey = String(opts.weekKey || '');
   var username = String(opts.username || '').trim().toLowerCase();
   var count = Math.max(1, Math.min(20, Number(opts.count) || 5));
   var pool = (Array.isArray(catalog) ? catalog : []).filter(function (q) {
-    return q && q.id && (q.team === 'BIOMEDIS' ? 'BIOMEDIS' : 'FMS') === team;
+    return q && q.id && quizNormalizeTeam_(q.team) === team;
   });
   var hist = history || {};
   function tierOf(q) {
     var seenCount = hist[q.id] ? Number(hist[q.id].count) || 0 : 0;
-    var sameTopic = Number(q.weekNumber) === weekNumber;
+    var sameTopic = quizClampWeekNumber_(q.weekNumber) === weekNumber;
     if (seenCount === 0) return sameTopic ? 0 : 1;
     return sameTopic ? 2 : 3;
   }
@@ -12078,7 +12113,7 @@ function quizRotationSelect_(catalog, history, options) {
     return String(a.id) < String(b.id) ? -1 : 1;
   });
   var selected = ranked.slice(0, Math.min(count, ranked.length));
-  var expanded = selected.filter(function (q) { return Number(q.weekNumber) !== weekNumber; });
+  var expanded = selected.filter(function (q) { return quizClampWeekNumber_(q.weekNumber) !== weekNumber; });
   var repeated = selected.filter(function (q) { return hist[q.id] && Number(hist[q.id].count) > 0; });
   var unseenBefore = pool.filter(function (q) { return !hist[q.id]; }).length;
   var unseenSelected = selected.filter(function (q) { return !hist[q.id]; }).length;
@@ -12098,7 +12133,7 @@ function quizRotationSelect_(catalog, history, options) {
     username: username,
     questionIds: selected.map(function (q) { return q.id; }),
     poolActiveTotal: pool.length,
-    topicPoolActiveTotal: pool.filter(function (q) { return Number(q.weekNumber) === weekNumber; }).length,
+    topicPoolActiveTotal: pool.filter(function (q) { return quizClampWeekNumber_(q.weekNumber) === weekNumber; }).length,
     unseenBefore: unseenBefore,
     remainingUnseenAfter: Math.max(0, unseenBefore - unseenSelected),
     expandedTopicCount: expanded.length,
@@ -12108,9 +12143,8 @@ function quizRotationSelect_(catalog, history, options) {
 }
 
 function quizRotationPlan_(ss, username, team, weekKey, count) {
-  var match = String(weekKey || '').match(/^(\d{4}-\d{2})-W([1-4])$/);
-  var wk = match ? weekKey : quizCurrentWeekKey_(Date.now());
-  var weekNumber = match ? Number(match[2]) : Number(wk.slice(-1));
+  var wk = quizValidWeekKey_(weekKey) || quizCurrentWeekKey_(Date.now());
+  var weekNumber = Number(wk.slice(-1));
   var catalog = quizRotationCatalog_(ss);
   var submissions = readWeeklyQuizSubmissionsFromSheet_(ss);
   var history = quizRotationHistory_(submissions, username, team, wk);
@@ -12133,26 +12167,26 @@ function quizAdminReminderSummary_(ss) {
     var draftTotal = 0;
     var oldestDraftAt = null;
     custom.forEach(function (q) {
-      var qTeam = q.team === 'BIOMEDIS' ? 'BIOMEDIS' : 'FMS';
+      var qTeam = quizNormalizeTeam_(q.team);
       if (qTeam !== team) return;
       if (quizQuestionStatus_(q) === 'DRAFT') {
         draftTotal++;
-        byWeek[Number(q.weekNumber) || 1].draft++;
+        byWeek[quizClampWeekNumber_(q.weekNumber)].draft++;
         var created = Number(q.createdAt) || null;
         if (created && (oldestDraftAt === null || created < oldestDraftAt)) oldestDraftAt = created;
       }
     });
     var activeTotal = 0;
     catalog.forEach(function (q) {
-      if (q.team !== team) return;
+      if (quizNormalizeTeam_(q.team) !== team) return;
       activeTotal++;
-      byWeek[Number(q.weekNumber) || 1].active++;
+      byWeek[quizClampWeekNumber_(q.weekNumber)].active++;
     });
     // Sisa belum pernah tersedikit di antara peserta yang sudah pernah
     // submit untuk tim ini; peserta baru sisa = seluruh pool aktif.
     var seenByUser = {};
     submissions.forEach(function (sub) {
-      if ((sub.team === 'BIOMEDIS' ? 'BIOMEDIS' : 'FMS') !== team) return;
+      if (quizNormalizeTeam_(sub.team) !== quizNormalizeTeam_(team)) return;
       var user = String(sub.username || '').trim().toLowerCase();
       if (!user) return;
       if (!seenByUser[user]) seenByUser[user] = {};
@@ -12160,7 +12194,7 @@ function quizAdminReminderSummary_(ss) {
       Object.keys(answers).forEach(function (qid) { seenByUser[user][qid] = true; });
     });
     var activeIds = {};
-    catalog.forEach(function (q) { if (q.team === team) activeIds[q.id] = true; });
+    catalog.forEach(function (q) { if (quizNormalizeTeam_(q.team) === team) activeIds[q.id] = true; });
     var minRemaining = activeTotal;
     var participantsLow = 0;
     Object.keys(seenByUser).forEach(function (user) {
@@ -12204,7 +12238,6 @@ function quizAdminReminderSummary_(ss) {
 // penanda profil). Akun Tamu bebas karena tidak bisa mengirim kuis.
 // ============================================================================
 var QUIZ_LOCK_PROP_KEY_ = 'FMS_QUIZ_LOCK_CONFIG_V1';
-var __currentQuizLockStatus_ = null;
 
 function quizLockDefaultConfig_() {
   return { enabled: false, lockStartsAt: '', graceDays: 0, enabledAt: '', updatedBy: '', updatedAt: '' };
@@ -12246,8 +12279,9 @@ function quizCurrentWeekKey_(nowMs) {
 }
 
 function quizIsKanitProfile_(jabatan) {
-  var text = ' ' + String(jabatan || '').toUpperCase().replace(/[^A-Z0-9]+/g, ' ') + ' ';
-  return text.indexOf(' KANIT ') !== -1 || text.indexOf(' KEPALA UNIT ') !== -1;
+  var text = String(jabatan || '').toUpperCase().replace(/[^A-Z0-9]+/g, ' ').trim();
+  return text === 'KANIT' || text.indexOf('KANIT ') === 0 ||
+    text === 'KEPALA UNIT' || text.indexOf('KEPALA UNIT ') === 0;
 }
 
 // Logika murni lock (diuji Node): tanpa akses sheet/properties.
@@ -12270,6 +12304,13 @@ function quizLockEvaluate_(input) {
     grace: false
   };
   if (!cfg.enabled) { base.state = 'off'; return base; }
+  if (effectiveAtMs === null) {
+    // Konfigurasi rusak/tanggal kosong tidak boleh menjebak semua teknisi.
+    base.state = 'config-error';
+    base.grace = true;
+    return base;
+  }
+  if (input && input.accountInactive) { base.state = 'inactive'; return base; }
   if (role === 'ADMIN' || role === 'TAMU' || !role || quizIsKanitProfile_(input && input.jabatan)) {
     base.state = 'exempt';
     return base;
@@ -12301,13 +12342,9 @@ var QUIZ_LOCK_ALLOWED_RPC_ = {
   updateOwnProfile: true,
   getCoreData: true,
   getAllData: true,
-  getHistoricalReports: true,
   saveReport: true,
   uploadPhotoToDrive: true,
-  appendAuditLog: true,
-  importPortalTicketsBatch: true,
-  updatePortalTicketAction: true,
-  syncTiketDariGmail: true
+  updatePortalTicketAction: true
 };
 
 function quizLockRpcAllowed_(fnName, args) {
@@ -12317,41 +12354,49 @@ function quizLockRpcAllowed_(fnName, args) {
   return QUIZ_LOCK_ALLOWED_RPC_[fnName] === true;
 }
 
+
 function quizLockStatusForSession_(session, ss) {
   var cfg = readQuizLockConfig_();
-  var weekKey = quizCurrentWeekKey_(Date.now());
+  var nowMs = Date.now();
+  var weekKey = quizCurrentWeekKey_(nowMs);
   if (!session || !session.username) {
-    return quizLockEvaluate_({ config: cfg, nowMs: Date.now(), role: '', weekKey: weekKey });
-  }
-  if (__currentQuizLockStatus_ && __currentQuizLockStatus_.username === session.username &&
-      __currentQuizLockStatus_.weekKey === weekKey) {
-    return __currentQuizLockStatus_;
+    return quizLockEvaluate_({ config: cfg, nowMs: nowMs, role: '', weekKey: weekKey });
   }
   var profile = null;
   var completed = false;
   var profileTeam = null;
-  if (cfg.enabled && session.role !== 'ADMIN' && session.role !== 'TAMU') {
+  var accountInactive = false;
+  // Profil Users adalah sumber tunggal tim kuis, termasuk saat lock mati,
+  // agar layar tidak menebak dari Members/sesi lama. Tidak ada cache global:
+  // instance Apps Script hangat tidak boleh menyajikan status basi sesudah
+  // submit atau sesudah admin mengubah konfigurasi.
+  if (session.role !== 'TAMU') {
     var spreadsheet = ss || getSpreadsheet_();
     profile = getQuizSubmitterProfile_(spreadsheet, session.username);
     profileTeam = profile ? quizTeamForProfile_(profile.tim, profile.jabatan) : null;
-    if (profileTeam) {
+    accountInactive = Boolean(profile && normalizeUserStatus_(profile.status) === 'Nonaktif');
+    if (cfg.enabled && profileTeam && session.role !== 'ADMIN') {
       var subs = readWeeklyQuizSubmissionsFromSheet_(spreadsheet);
       completed = subs.some(function (sub) {
-        return sub.weekKey === weekKey && sub.team === profileTeam &&
-          String(sub.username || '').toLowerCase() === String(session.username).toLowerCase();
+        return sub.weekKey === weekKey && quizNormalizeTeam_(sub.team) === profileTeam &&
+          String(sub.username || '').trim().toLowerCase() === String(session.username).trim().toLowerCase();
       });
     }
   }
   var status = quizLockEvaluate_({
     config: cfg,
-    nowMs: Date.now(),
+    nowMs: nowMs,
     role: session.role,
     jabatan: profile ? profile.jabatan : '',
     profileTeam: profileTeam,
     completed: completed,
+    accountInactive: accountInactive,
     weekKey: weekKey
   });
   status.username = session.username;
+  status.profileFound = session.role === 'TAMU' ? true : Boolean(profile);
+  status.profileTeam = profileTeam;
+  status.accountInactive = accountInactive;
   status.config = {
     enabled: cfg.enabled,
     lockStartsAt: cfg.lockStartsAt,
@@ -12359,7 +12404,6 @@ function quizLockStatusForSession_(session, ss) {
     updatedBy: cfg.updatedBy,
     updatedAt: cfg.updatedAt
   };
-  __currentQuizLockStatus_ = status;
   return status;
 }
 
@@ -12374,25 +12418,45 @@ function getQuizLockConfig(actorRole) {
   return { ok: true, config: readQuizLockConfig_() };
 }
 
+
 function saveQuizLockConfig(config, actorRole) {
   var session = assertAdminActorRole_(actorRole);
   if (!config || typeof config !== 'object') throw new Error('Konfigurasi lock kuis tidak valid.');
   var prev = readQuizLockConfig_();
   var enabled = config.enabled === true;
   var lockStartsAt = String(config.lockStartsAt || '').trim();
+  var graceDays = Math.max(0, Math.min(30, Math.round(Number(config.graceDays) || 0)));
   if (lockStartsAt && !isFinite(Date.parse(lockStartsAt))) {
     throw new Error('Tanggal/jam mulai lock tidak valid.');
+  }
+  if (enabled) {
+    if (!lockStartsAt && config.confirmImmediate !== true) {
+      throw new Error('Tanggal/jam mulai lock wajib diisi, atau konfirmasi lock berlaku sekarang.');
+    }
+    if (!lockStartsAt) lockStartsAt = new Date().toISOString();
+    var effectiveMs = Date.parse(lockStartsAt) + graceDays * 86400000;
+    var unchangedActive = prev.enabled && prev.lockStartsAt === lockStartsAt &&
+      Math.max(0, Math.min(30, Math.round(Number(prev.graceDays) || 0))) === graceDays;
+    if (effectiveMs <= Date.now() && config.confirmImmediate !== true && !unchangedActive) {
+      throw new Error('Lock akan berlaku sekarang. Konfirmasi aktivasi langsung sebelum menyimpan.');
+    }
+    var catalog = quizRotationCatalog_(getSpreadsheet_());
+    var poolFms = catalog.filter(function (q) { return quizNormalizeTeam_(q.team) === 'FMS'; }).length;
+    var poolBio = catalog.filter(function (q) { return quizNormalizeTeam_(q.team) === 'BIOMEDIS'; }).length;
+    if (poolFms < 5 || poolBio < 5) {
+      throw new Error('Lock belum bisa diaktifkan: pool soal aktif FMS ' + poolFms +
+        ' dan Biomedis ' + poolBio + '; masing-masing wajib minimal 5 soal.');
+    }
   }
   var next = {
     enabled: enabled,
     lockStartsAt: lockStartsAt,
-    graceDays: Math.max(0, Math.min(30, Math.round(Number(config.graceDays) || 0))),
+    graceDays: graceDays,
     enabledAt: enabled ? (prev.enabled && prev.enabledAt ? prev.enabledAt : new Date().toISOString()) : '',
     updatedBy: session.username || '',
     updatedAt: new Date().toISOString()
   };
   PropertiesService.getScriptProperties().setProperty(QUIZ_LOCK_PROP_KEY_, JSON.stringify(next));
-  __currentQuizLockStatus_ = null;
   appendAuditLog_({
     actorUsername: session.username,
     actorName: session.username,
@@ -12409,17 +12473,36 @@ function saveQuizLockConfig(config, actorRole) {
 
 // Saring bundle data saat terkunci: hanya laporan, tiket, identitas tim,
 
+
 function getQuizRotationPlan(team, weekKey, actorRole) {
   var session = requireVerifiedSession_(actorRole);
   var ss = getSpreadsheet_();
   var profile = getQuizSubmitterProfile_(ss, session.username);
   var profileTeam = profile ? quizTeamForProfile_(profile.tim, profile.jabatan) : null;
-  var requestedTeam = String(team || '').trim().toUpperCase() === 'BIOMEDIS' ? 'BIOMEDIS' : 'FMS';
-  if (session.role !== 'ADMIN' && profileTeam && requestedTeam !== profileTeam) {
-    throw new Error('Akses Ditolak: Tim kuis Anda terkunci ke Tim ' + profileTeam + ' mengikuti profil akun.');
+  var requestedTeam = quizNormalizeTeam_(team);
+  var currentWeekKey = quizCurrentWeekKey_(Date.now());
+  var requestedWeekKey = quizValidWeekKey_(weekKey) || currentWeekKey;
+  if (session.role !== 'ADMIN') {
+    if (!profile) {
+      throw new Error('Akun Anda tidak ditemukan di database. Hubungi admin sebelum mengerjakan kuis.');
+    }
+    if (normalizeUserStatus_(profile.status) === 'Nonaktif') {
+      throw new Error('Akun Anda berstatus Nonaktif. Hubungi Kepala Unit FMS.');
+    }
+    if (requestedTeam !== profileTeam) {
+      throw new Error('Akses Ditolak: Tim kuis Anda terkunci ke Tim ' + profileTeam + ' mengikuti profil akun.');
+    }
+    if (requestedWeekKey !== currentWeekKey) {
+      throw new Error('Paket kuis hanya tersedia untuk periode berjalan ' + currentWeekKey + '.');
+    }
   }
-  var planTeam = session.role === 'ADMIN' ? requestedTeam : (profileTeam || requestedTeam);
-  return { ok: true, rotation: quizRotationPlan_(ss, session.username, planTeam, weekKey, 5) };
+  var planTeam = session.role === 'ADMIN' ? requestedTeam : profileTeam;
+  return {
+    ok: true,
+    profileTeam: profileTeam,
+    weekKey: requestedWeekKey,
+    rotation: quizRotationPlan_(ss, session.username, planTeam, requestedWeekKey, 5)
+  };
 }
 
 function getQuizAdminReminder(actorRole) {
@@ -12545,13 +12628,14 @@ function quizAnswerKeyMap_(ss) {
 // diacak per akun/periode. Petakan ulang huruf rujukan itu ke label yang
 // benar-benar tampil di layar peserta (order[display] = indeks asal),
 // agar huruf pembahasan tidak bertabrakan dengan label opsi.
+
 function quizExplanationForDisplay_(explanation, order) {
   var text = String(explanation || '');
   if (!text || !Array.isArray(order) || order.length === 0) return text;
   return text.replace(
-    /\b(Jawaban benar(?: adalah)?|jawaban benar(?: adalah)?|Pilihan|pilihan|Opsi|opsi)\s+([A-D])\b/g,
+    /\b(Jawaban(?: yang)? benar(?: adalah)?|Pilihan|Opsi)\s+([A-Fa-f])\b/gi,
     function (match, prefix, letter) {
-      var originalIndex = letter.charCodeAt(0) - 65;
+      var originalIndex = letter.toUpperCase().charCodeAt(0) - 65;
       var displayIndex = order.indexOf(originalIndex);
       if (displayIndex < 0) return match;
       return prefix + ' ' + String.fromCharCode(65 + displayIndex);
@@ -12564,7 +12648,22 @@ function quizExplanationForDisplay_(explanation, order) {
 // sehingga pembahasan bisa dimuat ulang kapan pun tanpa submit baru.
 function quizFeedbackForSubmission_(ss, item) {
   if (!item || !item.answers || typeof item.answers !== 'object') return [];
-  var team = String(item.team || 'FMS').trim().toUpperCase() === 'BIOMEDIS' ? 'BIOMEDIS' : 'FMS';
+  if (Array.isArray(item.feedbackSnapshot) && item.feedbackSnapshot.length > 0) {
+    return item.feedbackSnapshot.filter(function (entry) {
+      return entry && entry.id && Object.prototype.hasOwnProperty.call(item.answers, entry.id);
+    }).map(function (entry) {
+      return {
+        id: String(entry.id),
+        selectedDisplayIndex: Number(entry.selectedDisplayIndex),
+        selectedOriginalIndex: entry.selectedOriginalIndex === null ? null : Number(entry.selectedOriginalIndex),
+        correctDisplayIndex: Number(entry.correctDisplayIndex),
+        correctOriginalIndex: Number(entry.correctOriginalIndex),
+        isCorrect: entry.isCorrect === true,
+        explanation: String(entry.explanation || '')
+      };
+    });
+  }
+  var team = quizNormalizeTeam_(item.team);
   var weekKey = String(item.weekKey || '').trim();
   var username = String(item.username || '').trim().toLowerCase();
   var keyMap = quizAnswerKeyMap_(ss);
@@ -12596,13 +12695,13 @@ function getWeeklyQuizFeedback(weekKey, team, actorRole) {
   var session = requireVerifiedSession_(actorRole || '');
   var ss = getSpreadsheet_();
   var wantedWeek = String(weekKey || '').trim();
-  var wantedTeam = String(team || 'FMS').trim().toUpperCase() === 'BIOMEDIS' ? 'BIOMEDIS' : 'FMS';
+  var wantedTeam = quizNormalizeTeam_(team);
   var subs = readWeeklyQuizSubmissionsFromSheet_(ss);
   var mine = null;
   for (var i = 0; i < subs.length; i++) {
     if (String(subs[i].username || '').trim().toLowerCase() === String(session.username).toLowerCase() &&
         String(subs[i].weekKey || '') === wantedWeek &&
-        String(subs[i].team || 'FMS') === wantedTeam) { mine = subs[i]; break; }
+        quizNormalizeTeam_(subs[i].team) === wantedTeam) { mine = subs[i]; break; }
   }
   if (!mine) return { ok: true, found: false, quizFeedback: [] };
   return {
@@ -12634,6 +12733,7 @@ function getQuizSubmitterProfile_(ss, username) {
   return null;
 }
 
+
 function saveWeeklyQuizSubmission(sub, actorRole) {
   var session = assertWritableActorRole_(actorRole);
   if (!sub || typeof sub !== 'object' || Array.isArray(sub) || !sub.id) {
@@ -12645,269 +12745,310 @@ function saveWeeklyQuizSubmission(sub, actorRole) {
     throw new Error('Akses Ditolak: Hasil kuis hanya dapat disimpan atas nama akun yang sedang login.');
   }
   var submitterUsername = isOwnerSession ? claimedUsername : session.username;
-  if (!submitterUsername) {
-    throw new Error('Data kuis mingguan tidak valid: username kosong.');
-  }
-  var team = String(sub.team || 'FMS').trim().toUpperCase() === 'BIOMEDIS' ? 'BIOMEDIS' : 'FMS';
-  var weekKeyMatch = String(sub.weekKey || '').trim().match(/^(\d{4}-\d{2})-W([1-4])$/);
-  var month = weekKeyMatch ? weekKeyMatch[1] : String(sub.month || '').trim();
-  var weekNumber = weekKeyMatch ? Number(weekKeyMatch[2]) : Number(sub.weekNumber);
-  if (!/^\d{4}-\d{2}$/.test(month) || [1, 2, 3, 4].indexOf(weekNumber) === -1) {
-    throw new Error('Data kuis mingguan tidak valid: periode kuis tidak dikenal.');
-  }
-  var weekKey = month + '-W' + weekNumber;
-  var lock = LockService.getScriptLock();
-  lock.waitLock(25000);
-  try {
-    var ss = getSpreadsheet_();
-    var sh = ensureWeeklyQuizSubmissionsSheet_(ss);
-    var now = Date.now();
-
-    // Nama/NIK/tim dari data Users, bukan klaim client.
-    var profile = getQuizSubmitterProfile_(ss, submitterUsername);
-    if (!profile && !isOwnerSession) {
-      throw new Error('Akun pengirim kuis tidak ditemukan di database.');
+  if (!submitterUsername) throw new Error('Data kuis mingguan tidak valid: username kosong.');
+  var team = quizNormalizeTeam_(sub.team);
+  var weekKey = quizValidWeekKey_(sub.weekKey);
+  if (!weekKey) {
+    var monthRaw = String(sub.month || '').trim();
+    var weekRaw = Number(sub.weekNumber);
+    if (/^\d{4}-(0[1-9]|1[0-2])$/.test(monthRaw) && [1, 2, 3, 4].indexOf(weekRaw) !== -1) {
+      weekKey = monthRaw + '-W' + weekRaw;
     }
-    var submitterNama = profile ? profile.nama : sanitizeSheetText_(sub.nama || submitterUsername, 120);
-    var submitterNik = profile ? profile.nik : String(sub.nik || '');
-    var submitterTim = (profile && profile.tim) ? profile.tim : sanitizeSheetText_(sub.timUnit || team, 80);
+  }
+  if (!weekKey) throw new Error('Data kuis mingguan tidak valid: periode kuis tidak dikenal.');
+  var month = weekKey.slice(0, 7);
+  var weekNumber = Number(weekKey.slice(-1));
+  var currentWeekKey = quizCurrentWeekKey_(Date.now());
+  if (session.role !== 'ADMIN' && !isOwnerSession && weekKey !== currentWeekKey) {
+    throw new Error('Kuis hanya bisa dikirim untuk periode berjalan ' + currentWeekKey + '. Muat ulang halaman lalu kerjakan paket minggu ini.');
+  }
 
-    // [Kuis 2027-01-02] Tim dikunci mengikuti profil akun. Non-admin tidak
-    // bisa mencatat skor tim lain; profil yang tidak jelas ditolak dengan
-    // pesan verifikasi (tidak ditebak). Admin/owner boleh kedua tim.
-    var profileTeam = profile ? quizTeamForProfile_(profile.tim, profile.jabatan) : null;
-    if (profile && /^nonaktif$/i.test(String(profile.status || ''))) {
-      throw new Error('Akun Anda berstatus Nonaktif. Hubungi Kepala Unit FMS.');
+  // Semua pembacaan/perhitungan berat dilakukan SEBELUM ScriptLock.
+  // Lock global hanya dipakai sesaat untuk cek race + tulis satu baris,
+  // agar submit tidak antre di belakang pembacaan Sheets lain dan tidak
+  // menahan akun lain. Ini akar perbaikan "Lock timeout" Eryputra.
+  var ss = getSpreadsheet_();
+  var sh = ensureWeeklyQuizSubmissionsSheet_(ss);
+  var now = Date.now();
+  var profile = getQuizSubmitterProfile_(ss, submitterUsername);
+  if (!profile && !isOwnerSession) {
+    throw new Error('Akun pengirim kuis tidak ditemukan di database. Hubungi admin.');
+  }
+  if (profile && normalizeUserStatus_(profile.status) === 'Nonaktif') {
+    throw new Error('Akun Anda berstatus Nonaktif. Hubungi Kepala Unit FMS.');
+  }
+  var profileTeam = profile ? quizTeamForProfile_(profile.tim, profile.jabatan) : null;
+  if (session.role !== 'ADMIN' && !isOwnerSession && profileTeam !== team) {
+    throw new Error('Akses Ditolak: Tim kuis Anda terkunci ke Tim ' + profileTeam +
+      ' mengikuti profil akun, tidak bisa mengirim untuk Tim ' + team + '. Muat ulang halaman agar paket mengikuti profil terbaru.');
+  }
+  var submitterNama = profile ? profile.nama : sanitizeSheetText_(sub.nama || submitterUsername, 120);
+  var submitterNik = profile ? profile.nik : String(sub.nik || '');
+  var submitterTim = (profile && profile.tim) ? profile.tim : sanitizeSheetText_(sub.timUnit || team, 80);
+
+  var answers = sub.answers && typeof sub.answers === 'object' && !Array.isArray(sub.answers) ? sub.answers : null;
+  var answerIds = answers ? Object.keys(answers) : [];
+  var existingSubmissions = readWeeklyQuizSubmissionsFromSheet_(ss);
+  var existing = null;
+  for (var ei = 0; ei < existingSubmissions.length; ei++) {
+    var ex = existingSubmissions[ei];
+    if (String(ex.username || '').trim().toLowerCase() === submitterUsername &&
+        ex.weekKey === weekKey && quizNormalizeTeam_(ex.team) === team) { existing = ex; break; }
+  }
+
+  function buildResult(savedItem, feedback, rotationPlan, alreadySaved) {
+    var list = existingSubmissions.filter(function (item) {
+      return !(String(item.username || '').trim().toLowerCase() === submitterUsername &&
+        item.weekKey === weekKey && quizNormalizeTeam_(item.team) === team);
+    });
+    list.unshift(savedItem);
+    var safeList = list.map(function (item) {
+      var copy = {};
+      for (var k in item) if (Object.prototype.hasOwnProperty.call(item, k)) copy[k] = item[k];
+      delete copy.feedbackSnapshot;
+      var own = String(item.username || '').trim().toLowerCase() === submitterUsername;
+      if (own) {
+        copy.quizFeedback = feedback;
+      } else if (session.role !== 'ADMIN') {
+        delete copy.answers;
+        copy.nik = '';
+      }
+      return copy;
+    });
+    var cfg = readQuizLockConfig_();
+    var lockStatus = quizLockEvaluate_({
+      config: cfg, nowMs: Date.now(), role: session.role,
+      jabatan: profile ? profile.jabatan : '', profileTeam: profileTeam,
+      completed: true, accountInactive: false, weekKey: currentWeekKey
+    });
+    lockStatus.username = session.username;
+    lockStatus.profileFound = Boolean(profile);
+    lockStatus.profileTeam = profileTeam;
+    lockStatus.accountInactive = false;
+    lockStatus.config = { enabled: cfg.enabled, lockStartsAt: cfg.lockStartsAt, graceDays: cfg.graceDays, updatedBy: cfg.updatedBy, updatedAt: cfg.updatedAt };
+    return {
+      ok: true, id: savedItem.id, team: team,
+      correctCount: savedItem.correctCount, totalQuestions: savedItem.totalQuestions,
+      score: savedItem.score, verifiedScore: true, alreadySaved: Boolean(alreadySaved),
+      quizFeedback: feedback, quizRotation: rotationPlan, quizRotationMismatch: false,
+      quizLock: lockStatus, weeklyQuizSubmissions: safeList
+    };
+  }
+
+  // Idempotensi: klik dobel/retry sesudah timeout tidak menulis ulang dan
+  // tidak mengubah skor. Jawaban berbeda sesudah feedback ditolak.
+  if (existing && session.role !== 'ADMIN' && !isOwnerSession) {
+    if (answers && quizAnswersEqual_(existing.answers, answers)) {
+      return buildResult(existing, quizFeedbackForSubmission_(ss, existing),
+        quizRotationPlan_(ss, submitterUsername, team, weekKey, 5), true);
     }
+    throw new Error('Kuis periode ini sudah tersimpan dan tidak bisa diubah. Pembahasan resmi dapat dilihat pada riwayat kuis.');
+  }
+
+  var rotationPlan = quizRotationPlan_(ss, submitterUsername, team, weekKey, 5);
+  var correctCount;
+  var totalQuestions;
+  var quizFeedbackResult = [];
+  var cleanAnswers = null;
+  if (answerIds.length > 0) {
     if (session.role !== 'ADMIN' && !isOwnerSession) {
-      if (!profileTeam) {
-        throw new Error(
-          'Tim kuis akun Anda belum terverifikasi dari profil (tim/jabatan belum jelas). ' +
-          'Hubungi admin untuk melengkapi profil sebelum mengirim kuis.'
-        );
-      }
-      if (profileTeam !== team) {
-        throw new Error(
-          'Akses Ditolak: Tim kuis Anda terkunci ke Tim ' + profileTeam +
-          ' mengikuti profil akun, tidak bisa mengirim untuk Tim ' + team + '.'
-        );
+      var expectedIds = rotationPlan.questionIds.slice().sort().join(',');
+      if (answerIds.length !== 5 || answerIds.slice().sort().join(',') !== expectedIds) {
+        throw new Error('Paket soal berubah atau belum lengkap. Muat ulang halaman lalu kerjakan 5 soal paket terbaru sebelum mengirim.');
       }
     }
-
-    // Skor: wajib ada jawaban untuk non-admin dan dihitung ulang di server.
-    var answers = sub.answers && typeof sub.answers === 'object' && !Array.isArray(sub.answers)
-      ? sub.answers
-      : null;
-    var answerIds = answers ? Object.keys(answers) : [];
-    var providedTotal = Math.round(Number(sub.totalQuestions) || 0);
-    var correctCount;
-    var totalQuestions;
-    var verifiedScore = false;
-    var quizFeedbackResult = [];
-    if (answerIds.length > 0) {
-      var keyMap = quizAnswerKeyMap_(ss);
-      var knownCount = 0;
-      var correct = 0;
-      var cleanAnswers = {};
-      var quizFeedback = [];
-      for (var a = 0; a < answerIds.length; a++) {
-        var qid = String(answerIds[a]);
-        var ansVal = Number(answers[qid]);
-        if (!Number.isInteger(ansVal) || ansVal < 0 || ansVal > 10) continue;
-        cleanAnswers[qid] = ansVal;
-        var key = keyMap[qid];
-        // Rotasi anti-ulang boleh memperluas topik ke minggu lain dalam
-        // tim yang sama; tim lain tetap tidak dinilai.
-        if (!key || key.team !== team) continue;
-        knownCount++;
-        var order = quizShuffledIndices_(
-          key.optionCount,
-          'mhkn-quiz-opt::' + weekKey + '::' + team + '::' + submitterUsername + '::' + qid
-        );
-        var correctDisplayIndex = order.indexOf(key.correctIndex);
-        var isCorrectAnswer = ansVal === correctDisplayIndex;
-        if (isCorrectAnswer) correct++;
-        // [Kuis 2027-01-02] Feedback resmi dari server SETELAH submit:
-        // indeks tampilan (sesuai urutan acak peserta) + indeks asal,
-        // benar/salah, dan pembahasan. Frontend tidak lagi menebak kunci.
-        quizFeedback.push({
-          id: qid,
-          selectedDisplayIndex: ansVal,
-          selectedOriginalIndex: ansVal >= 0 && ansVal < order.length ? order[ansVal] : null,
-          correctDisplayIndex: correctDisplayIndex,
-          correctOriginalIndex: key.correctIndex,
-          isCorrect: isCorrectAnswer,
-          explanation: quizExplanationForDisplay_(key.explanation, order)
-        });
-      }
-      if (knownCount === 0) {
+    var keyMap = quizAnswerKeyMap_(ss);
+    cleanAnswers = {};
+    var correct = 0;
+    for (var a = 0; a < answerIds.length; a++) {
+      var qid = String(answerIds[a]);
+      var ansVal = Number(answers[qid]);
+      var key = keyMap[qid];
+      if (!key || quizNormalizeTeam_(key.team) !== team || !key.active) {
         throw new Error('Jawaban kuis tidak dikenal server. Muat ulang soal lalu kirim lagi.');
       }
-      answers = cleanAnswers;
-      quizFeedbackResult = quizFeedback;
-      correctCount = correct;
-      // Paket kuis berisi 5 soal; total lebih kecil dari itu tidak diterima
-      // agar menjawab sebagian soal tidak menghasilkan skor penuh.
-      totalQuestions = Math.max(5, answerIds.length, Math.min(50, providedTotal || answerIds.length));
-      verifiedScore = true;
-    } else if (session.role === 'ADMIN') {
-      // Koreksi manual admin tanpa jawaban: tetap dibatasi wajar.
-      totalQuestions = Math.max(1, Math.min(50, providedTotal || 5));
-      correctCount = Math.max(0, Math.min(totalQuestions, Math.round(Number(sub.correctCount) || 0)));
-    } else {
-      throw new Error('Jawaban kuis wajib disertakan agar skor dapat diverifikasi server.');
+      if (!Number.isInteger(ansVal) || ansVal < 0 || ansVal >= key.optionCount) {
+        throw new Error('Pilihan jawaban kuis tidak valid. Muat ulang soal lalu kirim lagi.');
+      }
+      cleanAnswers[qid] = ansVal;
+      var order = quizShuffledIndices_(key.optionCount,
+        'mhkn-quiz-opt::' + weekKey + '::' + team + '::' + submitterUsername + '::' + qid);
+      var correctDisplayIndex = order.indexOf(key.correctIndex);
+      var isCorrectAnswer = ansVal === correctDisplayIndex;
+      if (isCorrectAnswer) correct++;
+      quizFeedbackResult.push({
+        id: qid, selectedDisplayIndex: ansVal,
+        selectedOriginalIndex: order[ansVal], correctDisplayIndex: correctDisplayIndex,
+        correctOriginalIndex: key.correctIndex, isCorrect: isCorrectAnswer,
+        explanation: quizExplanationForDisplay_(key.explanation, order)
+      });
     }
-    var score = totalQuestions > 0 ? Math.round((correctCount / totalQuestions) * 100) : 0;
-    // Metadata rotasi dihitung server (bukan klaim client) untuk audit
-    // perluasan topik/pengulangan dan sisa pool peserta ini.
-    var rotationPlan = quizRotationPlan_(ss, submitterUsername, team, weekKey, 5);
-    var rotationMismatch = answerIds.length > 0 && answerIds.slice().sort().join(',') !==
-      rotationPlan.questionIds.slice().sort().join(',');
+    correctCount = correct;
+    totalQuestions = answerIds.length;
+  } else if (session.role === 'ADMIN' || isOwnerSession) {
+    totalQuestions = Math.max(1, Math.min(50, Math.round(Number(sub.totalQuestions) || 5)));
+    correctCount = Math.max(0, Math.min(totalQuestions, Math.round(Number(sub.correctCount) || 0)));
+  } else {
+    throw new Error('Jawaban kuis wajib disertakan agar skor dapat diverifikasi server.');
+  }
+  var score = Math.round((correctCount / totalQuestions) * 100);
+  var savedId = existing ? existing.id : String(sub.id);
+  var savedItem = {
+    id: savedId, weekKey: weekKey, month: month, weekNumber: weekNumber, team: team,
+    username: submitterUsername, nama: submitterNama, nik: submitterNik, timUnit: submitterTim,
+    correctCount: correctCount, totalQuestions: totalQuestions, score: score,
+    answers: cleanAnswers || undefined,
+    submittedAt: String(sub.submittedAt || new Date(now).toISOString()),
+    createdAt: Number(sub.createdAt) || now,
+    rotationExpandedTopic: rotationPlan.expandedTopicCount,
+    rotationRepeatedCount: rotationPlan.repeatedCount,
+    rotationRemainingUnseen: rotationPlan.remainingUnseenAfter,
+    rotationReason: rotationPlan.reason || ''
+  };
+  var rowVals = [
+    "'" + savedId, "'" + weekKey, "'" + month, weekNumber, team,
+    "'" + submitterUsername, sanitizeSheetText_(submitterNama, 120), "'" + submitterNik,
+    sanitizeSheetText_(submitterTim, 80), correctCount, totalQuestions, score,
+    cleanAnswers ? JSON.stringify(cleanAnswers) : '',
+    "'" + savedItem.submittedAt, savedItem.createdAt,
+    rotationPlan.expandedTopicCount, rotationPlan.repeatedCount,
+    rotationPlan.remainingUnseenAfter, sanitizeSheetText_(rotationPlan.reason || '', 500),
+    JSON.stringify(quizFeedbackResult)
+  ];
 
+  var lock = LockService.getScriptLock();
+  var lockAcquired = false;
+  try {
+    lock.waitLock(30000);
+    lockAcquired = true;
+    // Cek race singkat di dalam lock: hanya sheet hasil kuis, tanpa
+    // membaca Users/bank soal/rotasi/riwayat lagi.
     var rows = sh.getDataRange().getValues();
     var foundRow = -1;
-    var foundId = String(sub.id);
     for (var i = 1; i < rows.length; i++) {
-      if (stripLeadingQuote_(rows[i][0]) === String(sub.id)) {
-        var rowOwner = stripLeadingQuote_(rows[i][5]).toLowerCase();
-        if (!isOwnerSession && rowOwner && rowOwner !== submitterUsername) {
-          throw new Error('Akses Ditolak: ID hasil kuis tersebut milik akun lain.');
-        }
+      var rowId = stripLeadingQuote_(rows[i][0]);
+      var rowOwner = stripLeadingQuote_(rows[i][5]).toLowerCase();
+      if (rowId === String(sub.id) && rowOwner && rowOwner !== submitterUsername && !isOwnerSession) {
+        throw new Error('Akses Ditolak: ID hasil kuis tersebut milik akun lain.');
+      }
+      if (stripLeadingQuote_(rows[i][1]) === weekKey &&
+          quizNormalizeTeam_(rows[i][4]) === team && rowOwner === submitterUsername) {
         foundRow = i + 1;
+        if (session.role !== 'ADMIN' && !isOwnerSession) {
+          var storedAnswers = {};
+          try { storedAnswers = JSON.parse(String(rows[i][12] || '{}')); } catch (parseErr) { storedAnswers = {}; }
+          if (cleanAnswers && quizAnswersEqual_(storedAnswers, cleanAnswers)) {
+            savedItem.id = rowId || savedId;
+            savedItem.correctCount = Number(rows[i][9]) || correctCount;
+            savedItem.totalQuestions = Number(rows[i][10]) || totalQuestions;
+            savedItem.score = Number(rows[i][11]) || score;
+            return buildResult(savedItem, quizFeedbackResult, rotationPlan, true);
+          }
+          throw new Error('Kuis periode ini sudah tersimpan dan tidak bisa diubah. Pembahasan resmi dapat dilihat pada riwayat kuis.');
+        }
+        savedItem.id = rowId || savedId;
+        rowVals[0] = "'" + savedItem.id;
         break;
       }
     }
-    if (foundRow < 0) {
-      // Satu hasil per user+minggu+tim: kirim ulang memperbarui baris yang sama.
-      for (var j = 1; j < rows.length; j++) {
-        if (
-          stripLeadingQuote_(rows[j][1]) === weekKey &&
-          String(rows[j][4] || 'FMS') === team &&
-          stripLeadingQuote_(rows[j][5]).toLowerCase() === submitterUsername
-        ) {
-          foundRow = j + 1;
-          foundId = stripLeadingQuote_(rows[j][0]) || foundId;
-          break;
+    if (foundRow > 0) sh.getRange(foundRow, 1, 1, rowVals.length).setValues([rowVals]);
+    else sh.appendRow(rowVals);
+    SpreadsheetApp.flush();
+  } catch (err) {
+    var msg = err && err.message ? err.message : String(err);
+    if (/lock timeout|timed out.*lock|lock.*timed out/i.test(msg)) {
+      // Request kembar mungkin sudah menyimpan. Periksa sekali di luar lock
+      // sebelum menyatakan gagal, agar status selesai tetap terbaca.
+      var after = readWeeklyQuizSubmissionsFromSheet_(ss);
+      for (var ai = 0; ai < after.length; ai++) {
+        var item = after[ai];
+        if (String(item.username || '').trim().toLowerCase() === submitterUsername &&
+            item.weekKey === weekKey && quizNormalizeTeam_(item.team) === team &&
+            cleanAnswers && quizAnswersEqual_(item.answers, cleanAnswers)) {
+          existingSubmissions = after;
+          return buildResult(item, quizFeedbackForSubmission_(ss, item), rotationPlan, true);
         }
       }
+      throw new Error('Server sedang sibuk menyimpan data lain. Jawaban belum tersimpan; tunggu beberapa detik lalu tekan Kirim lagi. Jangan ubah jawaban.');
     }
-    var rowVals = [
-      "'" + foundId,
-      "'" + weekKey,
-      "'" + month,
-      weekNumber,
-      team,
-      "'" + submitterUsername,
-      sanitizeSheetText_(submitterNama, 120),
-      "'" + submitterNik,
-      sanitizeSheetText_(submitterTim, 80),
-      correctCount,
-      totalQuestions,
-      score,
-      answers ? JSON.stringify(answers) : '',
-      "'" + String(sub.submittedAt || new Date(now).toISOString()),
-      Number(sub.createdAt) || now,
-      rotationPlan.expandedTopicCount,
-      rotationPlan.repeatedCount,
-      rotationPlan.remainingUnseenAfter,
-      sanitizeSheetText_(rotationPlan.reason || '', 500)
-    ];
-    if (foundRow > 0) {
-      sh.getRange(foundRow, 1, 1, rowVals.length).setValues([rowVals]);
-    } else {
-      sh.appendRow(rowVals);
-    }
-    SpreadsheetApp.flush();
-    return {
-      ok: true,
-      id: foundId,
-      team: team,
-      correctCount: correctCount,
-      totalQuestions: totalQuestions,
-      score: score,
-      verifiedScore: verifiedScore,
-      quizFeedback: quizFeedbackResult,
-      quizRotation: rotationPlan,
-      quizRotationMismatch: rotationMismatch,
-      quizLock: (function () { __currentQuizLockStatus_ = null; return quizLockStatusForSession_(session, ss); })(),
-      weeklyQuizSubmissions: filterQuizSubmissionsForSession_(
-        readWeeklyQuizSubmissionsFromSheet_(ss),
-        session,
-        ss
-      )
-    };
+    throw err;
   } finally {
-    lock.releaseLock();
+    if (lockAcquired) lock.releaseLock();
   }
+  return buildResult(savedItem, quizFeedbackResult, rotationPlan, false);
 }
+
 
 function saveWeeklyQuizQuestion(q, actorRole) {
   var session = assertAdminActorRole_(actorRole);
-  if (!q || typeof q !== 'object' || !q.id) {
-    throw new Error('Data soal kuis tidak valid.');
+  if (!q || typeof q !== 'object' || !q.id) throw new Error('Data soal kuis tidak valid.');
+  var options = (Array.isArray(q.options) ? q.options : []).map(function (o) { return sanitizeSheetText_(o || '', 500); });
+  var questionText = sanitizeSheetText_(q.question || '', 1000);
+  var correctIndex = Number(q.correctIndex);
+  if (!questionText || options.length !== 4 || options.some(function (o) { return !o; }) ||
+      !Number.isInteger(correctIndex) || correctIndex < 0 || correctIndex > 3) {
+    throw new Error('Soal wajib berisi pertanyaan, tepat 4 pilihan tidak kosong, dan kunci jawaban A-D yang valid.');
   }
+  var ss = getSpreadsheet_();
+  var sh = ensureWeeklyQuizQuestionsSheet_(ss);
+  var now = Date.now();
+  var rows = sh.getDataRange().getValues();
+  var foundRow = -1;
+  var existingQuestionText = '';
+  for (var i = 1; i < rows.length; i++) {
+    if (stripLeadingQuote_(rows[i][0]) === String(q.id)) {
+      foundRow = i + 1;
+      existingQuestionText = String(rows[i][4] || '');
+      break;
+    }
+  }
+  var requestedStatus = quizNormalizeStatusInput_(q.status, foundRow > 0 ? quizQuestionStatus_({ status: rows[foundRow - 1][10] }) : 'DRAFT');
+  var textUnchanged = foundRow > 0 && quizNormalizeQuestionText_(questionText) === quizNormalizeQuestionText_(existingQuestionText);
+  // Soal baru / teks berubah tidak bisa langsung terbit hanya karena payload
+  // membawa APPROVED. Approve eksplisit hanya untuk soal existing teks sama
+  // (tombol Setujui), kecuali admin mengirim approveExplicit.
+  var status = requestedStatus;
+  if (status === 'APPROVED' && q.approveExplicit !== true && (foundRow < 0 || !textUnchanged)) status = 'DRAFT';
+  if (status === 'APPROVED' && !String(q.explanation || '').trim()) {
+    throw new Error('Pembahasan wajib diisi sebelum soal disetujui.');
+  }
+  if (!textUnchanged) {
+    var similar = quizFindSimilarQuestion_(ss, questionText, String(q.id));
+    if (similar) {
+      throw new Error('Soal ditolak anti-duplikat: sangat mirip soal ' + similar.source +
+        ' (' + similar.id + ', kemiripan ' + Math.round(similar.similarity * 100) + '%): "' +
+        String(similar.question || '').slice(0, 120) + '". Ubah redaksi/konsep soal lalu simpan lagi.');
+    }
+  }
+  var active = quizQuestionActive_(q);
+  var reviewed = status !== 'DRAFT' || q.status !== undefined;
+  var rowVals = [
+    "'" + String(q.id), quizClampWeekNumber_(q.weekNumber), quizNormalizeTeam_(q.team),
+    sanitizeSheetText_(q.topic || '', 160), questionText, JSON.stringify(options), correctIndex,
+    sanitizeSheetText_(q.explanation || '', 4000), sanitizeSheetText_(q.createdBy || '', 120),
+    Number(q.createdAt) || now, status, active ? 'TRUE' : 'FALSE',
+    reviewed ? sanitizeSheetText_(session.username || '', 120) : '', reviewed ? now : ''
+  ];
   var lock = LockService.getScriptLock();
-  lock.waitLock(25000);
+  var acquired = false;
   try {
-    var ss = getSpreadsheet_();
-    var sh = ensureWeeklyQuizQuestionsSheet_(ss);
-    var now = Date.now();
-    var rows = sh.getDataRange().getValues();
-    var foundRow = -1;
-    var existingQuestionText = '';
-    for (var i = 1; i < rows.length; i++) {
-      if (stripLeadingQuote_(rows[i][0]) === String(q.id)) {
-        foundRow = i + 1;
-        existingQuestionText = String(rows[i][4] || '');
-        break;
-      }
+    lock.waitLock(30000); acquired = true;
+    var freshRows = sh.getDataRange().getValues();
+    var freshRow = -1;
+    for (var j = 1; j < freshRows.length; j++) {
+      if (stripLeadingQuote_(freshRows[j][0]) === String(q.id)) { freshRow = j + 1; break; }
     }
-    // [Kuis 2027-01-02] Soal baru selalu DRAFT kecuali admin eksplisit
-    // mengirim status APPROVED (tombol Setujui). Update status/aktif saja
-    // (teks sama) tidak kena anti-duplikat agar soal warisan tetap bisa
-    // di-approve/reject/nonaktifkan.
-    var status = quizNormalizeStatusInput_(q.status, foundRow > 0 ? quizQuestionStatus_({ status: rows[foundRow - 1][10] }) : 'DRAFT');
-    var active = quizQuestionActive_(q);
-    var questionText = sanitizeSheetText_(q.question || '', 1000);
-    var textUnchanged = foundRow > 0 &&
-      quizNormalizeQuestionText_(questionText) === quizNormalizeQuestionText_(existingQuestionText);
-    if (!textUnchanged) {
-      var similar = quizFindSimilarQuestion_(ss, questionText, String(q.id));
-      if (similar) {
-        throw new Error(
-          'Soal ditolak anti-duplikat: sangat mirip soal ' + similar.source +
-          ' (' + similar.id + ', kemiripan ' + Math.round(similar.similarity * 100) + '%): "' +
-          String(similar.question || '').slice(0, 120) + '". Ubah redaksi/konsep soal lalu simpan lagi.'
-        );
-      }
-    }
-    var reviewed = status !== 'DRAFT' || q.status !== undefined;
-    var rowVals = [
-      "'" + String(q.id),
-      Number(q.weekNumber) || 1,
-      String(q.team || 'FMS') === 'BIOMEDIS' ? 'BIOMEDIS' : 'FMS',
-      sanitizeSheetText_(q.topic || '', 160),
-      questionText,
-      JSON.stringify(Array.isArray(q.options) ? q.options.slice(0, 6) : []),
-      Number(q.correctIndex) || 0,
-      sanitizeSheetText_(q.explanation || '', 4000),
-      sanitizeSheetText_(q.createdBy || '', 120),
-      Number(q.createdAt) || now,
-      status,
-      active ? 'TRUE' : 'FALSE',
-      reviewed ? sanitizeSheetText_(session.username || '', 120) : '',
-      reviewed ? now : ''
-    ];
-    if (foundRow > 0) {
-      sh.getRange(foundRow, 1, 1, rowVals.length).setValues([rowVals]);
-    } else {
-      sh.appendRow(rowVals);
-    }
+    if (freshRow > 0) sh.getRange(freshRow, 1, 1, rowVals.length).setValues([rowVals]);
+    else sh.appendRow(rowVals);
     SpreadsheetApp.flush();
-    return { ok: true, id: String(q.id), status: status, active: active, weeklyQuizQuestions: readWeeklyQuizQuestionsFromSheet_(ss) };
-  } finally {
-    lock.releaseLock();
-  }
+  } catch (err) {
+    var msg = err && err.message ? err.message : String(err);
+    if (/lock timeout|timed out.*lock|lock.*timed out/i.test(msg)) {
+      throw new Error('Server sedang sibuk. Soal belum tersimpan; tunggu beberapa detik lalu simpan lagi.');
+    }
+    throw err;
+  } finally { if (acquired) lock.releaseLock(); }
+  return { ok: true, id: String(q.id), status: status, active: active, weeklyQuizQuestions: readWeeklyQuizQuestionsFromSheet_(ss) };
 }
 
 function saveWeeklyQuizQuestionsBatch(questions, actorRole) {
@@ -12938,11 +13079,10 @@ function saveWeeklyQuizQuestionsBatch(questions, actorRole) {
       var q = questions[j];
       if (!q || typeof q !== 'object' || !q.id || !q.question) continue;
       var qId = String(q.id);
-      var wk = Number(q.weekNumber);
-      if (wk !== 1 && wk !== 2 && wk !== 3 && wk !== 4) wk = 1;
-      var opts = Array.isArray(q.options) ? q.options.slice(0, 6) : [];
+      var wk = quizClampWeekNumber_(q.weekNumber);
+      var opts = (Array.isArray(q.options) ? q.options : []).map(function (o) { return sanitizeSheetText_(o || '', 500); });
       var cIdx = Number(q.correctIndex);
-      if (isNaN(cIdx) || cIdx < 0 || cIdx >= opts.length) cIdx = 0;
+      if (opts.length !== 4 || opts.some(function (o) { return !o; }) || !Number.isInteger(cIdx) || cIdx < 0 || cIdx > 3) continue;
       // [Kuis 2027-01-02] Import massal (termasuk hasil Gemini tempel)
       // selalu DRAFT menunggu approve admin, dan yang mirip bank
       // bawaan/custom/batch ini sendiri dilewati + dilaporkan, tidak
@@ -12965,11 +13105,11 @@ function saveWeeklyQuizQuestionsBatch(questions, actorRole) {
         continue;
       }
       batchSeenTexts.push(String(q.question || ''));
-      var batchStatus = quizNormalizeStatusInput_(q.status, 'DRAFT');
+      var batchStatus = 'DRAFT'; // Import selalu draft, payload APPROVED diabaikan.
       var rowVals = [
         "'" + qId,
         wk,
-        String(q.team || 'FMS') === 'BIOMEDIS' ? 'BIOMEDIS' : 'FMS',
+        quizNormalizeTeam_(q.team),
         sanitizeSheetText_(q.topic || '', 160),
         sanitizeSheetText_(q.question || '', 1000),
         JSON.stringify(opts),
@@ -12982,8 +13122,11 @@ function saveWeeklyQuizQuestionsBatch(questions, actorRole) {
         '',
         ''
       ];
-      if (rowById[qId]) {
-        sh.getRange(rowById[qId], 1, 1, rowVals.length).setValues([rowVals]);
+      if (rowById[qId] && rowById[qId] > 0) {
+        // Import tidak menimpa soal existing/status approve; lewati agar
+        // perubahan bank soal selalu lewat review admin per soal.
+        skippedDuplicates.push({ id: qId, question: String(q.question || '').slice(0, 160), similarTo: 'id-sudah-ada', similarity: 1 });
+        continue;
       } else {
         toAppend.push(rowVals);
         rowById[qId] = -1;

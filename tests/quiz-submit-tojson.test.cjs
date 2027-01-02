@@ -10,7 +10,7 @@ const bridge = fs.readFileSync(path.join(root, 'src/services/gasBridge.ts'), 'ut
 const sw = fs.readFileSync(path.join(root, 'public/sw.js'), 'utf8');
 
 assert.ok(
-  app.includes('saveRemote:async(e,t)=>{let n=await zb(n=>n.saveWeeklyQuizSubmission(e,t))'),
+  app.includes('zb(n=>n.saveWeeklyQuizSubmission(e,t),{timeoutMs:6e4,retries:0})'),
   'submit kuis harus meneruskan actorRole/token t, bukan runner'
 );
 assert.ok(
@@ -21,7 +21,7 @@ assert.ok(
   bridge.includes("prop === 'toJSON' || prop === 'then' || prop === 'catch' || prop === 'finally'"),
   'Proxy runner harus menolak properti serialisasi/Promise'
 );
-assert.ok(sw.includes('v92-kuis-huruf-pembahasan'), 'cache harus naik ke v92');
+assert.ok(sw.includes('v93-kuis-semua-akun-lock-timeout'), 'cache harus naik ke v93');
 
 function makeRunner(calls) {
   return new Proxy({}, {

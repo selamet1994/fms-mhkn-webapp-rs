@@ -52,6 +52,18 @@ const DEFAULT_EMAIL_CFG: DailyEmailConfig = {
   lastSentRecipient: '',
 };
 
+function isoToWibInput(iso: string): string {
+  const ms = Date.parse(iso || '');
+  if (!Number.isFinite(ms)) return '';
+  return new Date(ms + 7 * 3600000).toISOString().slice(0, 16);
+}
+
+function wibInputToIso(value: string): string {
+  const m = String(value || '').match(/^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})/);
+  if (!m) return '';
+  return new Date(Date.UTC(+m[1], +m[2] - 1, +m[3], +m[4] - 7, +m[5])).toISOString();
+}
+
 const SystemOpsPanel: React.FC<SystemOpsPanelProps> = ({ onClose, onRefreshBmkg }) => {
   const [status, setStatus] = useState<SystemOpsStatus | null>(null);
   const [emailCfg, setEmailCfg] = useState<DailyEmailConfig>(DEFAULT_EMAIL_CFG);
@@ -80,59 +92,69 @@ const SystemOpsPanel: React.FC<SystemOpsPanelProps> = ({ onClose, onRefreshBmkg 
     >;
   } | null>(null);
   const [quizReminderError, setQuizReminderError] = useState<string>('');
+  const [quizLockLoaded, setQuizLockLoaded] = useState<boolean>(false);
+  const [quizLockError, setQuizLockError] = useState<string>('');
+
+  const loadQuizReminder = async () => {
+    try {
+      const reminderRes = await callGas<{ ok: boolean; reminder?: typeof quizAdminReminder }>(
+        'getQuizAdminReminder'
+      );
+      if (reminderRes?.reminder) {
+        setQuizAdminReminder(reminderRes.reminder);
+        setQuizReminderError('');
+      } else {
+        setQuizReminderError('Respons pengingat approve kuis kosong dari backend.');
+      }
+    } catch (err) {
+      setQuizReminderError(
+        err instanceof Error ? err.message : 'Pengingat approve kuis gagal dimuat dari backend.'
+      );
+    }
+  };
 
   const loadStatus = async () => {
     setLoading(true);
-    try {
-      const res = await callGas<SystemOpsStatus>('getSystemOpsStatus');
+    // Status, konfigurasi lock, dan pengingat dimuat independen: kegagalan
+    // satu bagian tidak menggantung bagian lain dan tidak menimpa konfigurasi
+    // lock server dengan default lokal.
+    const [statusRes, lockRes] = await Promise.allSettled([
+      callGas<SystemOpsStatus>('getSystemOpsStatus'),
+      callGas<{ ok: boolean; config?: typeof quizLockCfg }>('getQuizLockConfig'),
+      loadQuizReminder(),
+    ]);
+    if (statusRes.status === 'fulfilled') {
+      const res = statusRes.value;
       setStatus(res);
-      if (res?.dailyEmail) {
-        setEmailCfg({
-          ...DEFAULT_EMAIL_CFG,
-          ...res.dailyEmail,
-        });
-      }
-      try {
-        const lockRes = await callGas<{ ok: boolean; config?: typeof quizLockCfg }>('getQuizLockConfig');
-        if (lockRes?.config) setQuizLockCfg({ ...lockRes.config });
-      } catch {
-        // Backend lama belum punya lock kuis; biarkan default nonaktif.
-      }
-      try {
-        const reminderRes = await callGas<{ ok: boolean; reminder?: typeof quizAdminReminder }>(
-          'getQuizAdminReminder'
-        );
-        if (reminderRes?.reminder) {
-          setQuizAdminReminder(reminderRes.reminder);
-          setQuizReminderError('');
-        } else {
-          setQuizReminderError('Respons pengingat approve kuis kosong dari backend.');
-        }
-      } catch (err) {
-        // Tampilkan kegagalan apa adanya agar tidak diam-diam hilang.
-        setQuizReminderError(
-          err instanceof Error ? err.message : 'Pengingat approve kuis gagal dimuat dari backend.'
-        );
-      }
+      if (res?.dailyEmail) setEmailCfg({ ...DEFAULT_EMAIL_CFG, ...res.dailyEmail });
       if (res?.aiAgent) {
-        setAiCfg({
-          ...DEFAULT_AI_CFG,
-          ...res.aiAgent,
-        });
+        setAiCfg({ ...DEFAULT_AI_CFG, ...res.aiAgent });
       } else if (typeof res?.geminiOcrConfigured === 'boolean') {
         setAiCfg((prev) => ({ ...prev, hasApiKey: res.geminiOcrConfigured }));
       }
-    } catch (err) {
+    } else {
       setNotice({
         kind: 'error',
         text:
-          err instanceof Error
-            ? err.message
-            : 'Gagal memuat status sistem. Pastikan Anda login sebagai Admin dan Code.gs Rev.32 sudah di-deploy.',
+          statusRes.reason instanceof Error
+            ? statusRes.reason.message
+            : 'Gagal memuat status sistem. Pastikan Anda login sebagai Admin dan Code.gs Rev.36 sudah di-deploy.',
       });
-    } finally {
-      setLoading(false);
     }
+    if (lockRes.status === 'fulfilled' && lockRes.value?.config) {
+      const cfg = lockRes.value.config;
+      setQuizLockCfg({ ...cfg, lockStartsAt: isoToWibInput(cfg.lockStartsAt || '') });
+      setQuizLockLoaded(true);
+      setQuizLockError('');
+    } else {
+      setQuizLockLoaded(false);
+      setQuizLockError(
+        lockRes.status === 'rejected' && lockRes.reason instanceof Error
+          ? lockRes.reason.message
+          : 'Konfigurasi lock kuis kosong dari backend.'
+      );
+    }
+    setLoading(false);
   };
 
   useEffect(() => {
@@ -501,6 +523,7 @@ const SystemOpsPanel: React.FC<SystemOpsPanelProps> = ({ onClose, onRefreshBmkg 
       if (typeof syncFn === 'function') {
         void Promise.resolve(syncFn({ hydrateModules: true, forceModules: true })).catch(() => {});
       }
+      await loadQuizReminder();
       setNotice({ kind: 'ok', text: res.message || `Berhasil membuat ${res.added ?? 0} soal baru.` });
     } catch (err) {
       setNotice({ kind: 'error', text: err instanceof Error ? err.message : 'Gagal membuat soal kuis AI.' });
@@ -510,18 +533,43 @@ const SystemOpsPanel: React.FC<SystemOpsPanelProps> = ({ onClose, onRefreshBmkg 
   };
 
   const handleSaveQuizLock = async () => {
+    if (!quizLockLoaded) {
+      setNotice({ kind: 'error', text: 'Konfigurasi lock belum termuat dari server. Muat ulang panel sebelum menyimpan.' });
+      return;
+    }
+    const graceDays = Math.max(0, Math.min(30, Number(quizLockCfg.graceDays) || 0));
+    const lockStartsAtIso = quizLockCfg.lockStartsAt ? wibInputToIso(quizLockCfg.lockStartsAt) : '';
+    const effectiveMs = lockStartsAtIso ? Date.parse(lockStartsAtIso) + graceDays * 86400000 : 0;
+    const confirmImmediate =
+      quizLockCfg.enabled && (!lockStartsAtIso || effectiveMs <= Date.now());
+    if (
+      confirmImmediate &&
+      !window.confirm(
+        'Lock akan berlaku sekarang untuk teknisi yang belum menyelesaikan kuis minggu ini. Lanjutkan?'
+      )
+    ) {
+      return;
+    }
     setBusyAction('quiz-lock');
     try {
       const res = await callGas<{ ok: boolean; config?: typeof quizLockCfg }>('saveQuizLockConfig', {
         enabled: quizLockCfg.enabled,
-        lockStartsAt: quizLockCfg.lockStartsAt ? new Date(quizLockCfg.lockStartsAt).toISOString() : '',
-        graceDays: Math.max(0, Math.min(30, Number(quizLockCfg.graceDays) || 0)),
+        lockStartsAt: lockStartsAtIso,
+        graceDays,
+        confirmImmediate,
       });
-      if (res?.config) setQuizLockCfg({ ...res.config });
+      if (res?.config) {
+        setQuizLockCfg({ ...res.config, lockStartsAt: isoToWibInput(res.config.lockStartsAt || '') });
+      }
+      const syncFn = (window as unknown as { __FMS_SYNC__?: (opts?: unknown) => Promise<unknown> | void }).__FMS_SYNC__;
+      if (typeof syncFn === 'function') {
+        void Promise.resolve(syncFn({ hydrateModules: true, forceModules: true })).catch(() => {});
+      }
+      window.dispatchEvent(new CustomEvent('fms:quiz-lock-changed', { detail: res?.config || null }));
       setNotice({
         kind: 'ok',
-        text: quizLockCfg.enabled
-          ? 'Lock Kuis Mingguan diaktifkan sesuai tanggal mulai + masa tenggang. Teknisi yang belum selesai hanya bisa membuka Kuis, Laporan, dan Tiket Portal.'
+        text: res?.config?.enabled
+          ? 'Lock Kuis Mingguan diaktifkan sesuai tanggal mulai WIB + masa tenggang. Teknisi yang belum selesai hanya bisa membuka Kuis, Laporan, dan Tiket Portal.'
           : 'Lock Kuis Mingguan dinonaktifkan. Semua menu terbuka seperti biasa.',
       });
     } catch (err) {
@@ -798,24 +846,26 @@ const SystemOpsPanel: React.FC<SystemOpsPanelProps> = ({ onClose, onRefreshBmkg 
                 tetap bisa dipakai untuk keadaan darurat. Admin bebas lock.
               </p>
             </div>
-            <span className={`fms-ops-pill ${quizLockCfg.enabled ? 'on' : 'off'}`}>
-              {quizLockCfg.enabled ? 'Lock Aktif' : 'Lock Nonaktif'}
+            <span className={`fms-ops-pill ${quizLockLoaded && quizLockCfg.enabled ? 'on' : 'off'}`}>
+              {!quizLockLoaded ? 'Lock Memuat…' : quizLockCfg.enabled ? 'Lock Aktif' : 'Lock Nonaktif'}
             </span>
           </div>
           <label style={{ display: 'flex', gap: 8, alignItems: 'center', marginTop: 10 }}>
             <input
               type="checkbox"
               checked={quizLockCfg.enabled}
+              disabled={!quizLockLoaded || Boolean(busyAction)}
               onChange={(e) => setQuizLockCfg((prev) => ({ ...prev, enabled: e.target.checked }))}
             />
             <span>Aktifkan lock kuis mingguan</span>
           </label>
           <div className="fms-ops-actions-row" style={{ marginTop: 10 }}>
             <label>
-              Mulai lock (tanggal/jam)
+              Mulai lock (tanggal/jam WIB)
               <input
                 type="datetime-local"
-                value={quizLockCfg.lockStartsAt ? quizLockCfg.lockStartsAt.slice(0, 16) : ''}
+                value={quizLockCfg.lockStartsAt}
+                disabled={!quizLockLoaded || Boolean(busyAction)}
                 onChange={(e) => setQuizLockCfg((prev) => ({ ...prev, lockStartsAt: e.target.value }))}
               />
             </label>
@@ -826,18 +876,25 @@ const SystemOpsPanel: React.FC<SystemOpsPanelProps> = ({ onClose, onRefreshBmkg 
                 min={0}
                 max={30}
                 value={quizLockCfg.graceDays}
+                disabled={!quizLockLoaded || Boolean(busyAction)}
                 onChange={(e) => setQuizLockCfg((prev) => ({ ...prev, graceDays: Number(e.target.value) || 0 }))}
               />
             </label>
             <button
               type="button"
               className="fms-btn-secondary"
-              disabled={Boolean(busyAction)}
+              disabled={Boolean(busyAction) || !quizLockLoaded}
               onClick={() => void handleSaveQuizLock()}
             >
               {busyAction === 'quiz-lock' ? 'Menyimpan...' : 'Simpan Konfigurasi Lock'}
             </button>
           </div>
+          {quizLockError ? (
+            <div className="fms-ops-email-meta" style={{ marginTop: 10 }}>
+              <strong>Konfigurasi lock gagal dimuat:</strong> {quizLockError} Tombol simpan dikunci agar
+              konfigurasi server tidak tertimpa default.
+            </div>
+          ) : null}
           {quizAdminReminder ? (
             <div className="fms-ops-email-meta" style={{ marginTop: 10 }}>
               <strong>Pengingat approve kuis:</strong> {quizAdminReminder.draftTotal} soal draft menunggu

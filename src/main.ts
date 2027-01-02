@@ -29,14 +29,40 @@ function registerServiceWorker(): void {
   // HP teknisi bisa lama memegang bundle lama (mis. pemetaan teknisi umum
   // belum ada). Paksa cek update tiap buka dan muat ulang sekali saat
   // service worker baru mengambil alih, agar perbaikan benar-benar sampai.
+  let hadController = Boolean(navigator.serviceWorker.controller);
   let reloadingForUpdate = false;
   navigator.serviceWorker.addEventListener('controllerchange', () => {
+    // Instalasi pertama bukan update: jangan reload dan jangan hapus form.
+    if (!hadController) {
+      hadController = true;
+      return;
+    }
     if (reloadingForUpdate) return;
+    const active = document.activeElement as HTMLElement | null;
+    const editing =
+      active &&
+      (active.tagName === 'TEXTAREA' ||
+        active.tagName === 'SELECT' ||
+        (active.tagName === 'INPUT' && (active as HTMLInputElement).type !== 'password'));
+    if (editing || document.querySelector('[data-fms-dirty="1"]')) {
+      if (!document.getElementById('fms-sw-update-banner')) {
+        const banner = document.createElement('button');
+        banner.id = 'fms-sw-update-banner';
+        banner.type = 'button';
+        banner.textContent = 'Versi baru tersedia. Ketuk untuk muat ulang setelah selesai mengisi.';
+        banner.style.cssText =
+          'position:fixed;left:12px;right:12px;bottom:12px;z-index:99999;padding:12px;border-radius:12px;border:0;background:#065f46;color:#fff;font-weight:700';
+        banner.addEventListener('click', () => window.location.reload());
+        document.body.appendChild(banner);
+      }
+      return;
+    }
     try {
-      if (sessionStorage.getItem('fms_sw_reloaded_for_update') === '1') return;
-      sessionStorage.setItem('fms_sw_reloaded_for_update', '1');
+      const last = Number(sessionStorage.getItem('fms_sw_reloaded_at') || 0);
+      if (Date.now() - last < 15000) return;
+      sessionStorage.setItem('fms_sw_reloaded_at', String(Date.now()));
     } catch {
-      // sessionStorage tidak tersedia: tetap reload sekali di sesi ini.
+      // sessionStorage tidak tersedia: flag in-memory tetap mencegah loop.
     }
     reloadingForUpdate = true;
     window.location.reload();
@@ -180,7 +206,7 @@ function renderApiSetupScreen(initialError?: string): void {
           <strong>Database 100% Tetap di Google Drive Anda</strong>
           <p>
             Masukkan URL Web App hasil <em>Deploy → Manage deployments</em> dari file
-            <code>backend/Code.gs</code> (Rev.32) pada proyek Apps Script lama Anda agar seluruh
+            <code>backend/Code.gs</code> (Rev.36) pada proyek Apps Script lama Anda agar seluruh
             5 Spreadsheet &amp; folder Google Drive langsung terhubung tanpa migrasi data.
           </p>
         </div>
@@ -240,7 +266,7 @@ function renderApiSetupScreen(initialError?: string): void {
     testBtn.disabled = false;
     if (res.ok) {
       setStatus(
-        `Terhubung! Backend aktif (${res.version || 'Rev.32'}, Split 5 DB: ${res.splitDb ? 'Aktif' : 'Nonaktif'}). Klik "Simpan & Buka Aplikasi".`,
+        `Terhubung! Backend aktif (${res.version || 'Rev.36'}, Split 5 DB: ${res.splitDb ? 'Aktif' : 'Nonaktif'}). Klik "Simpan & Buka Aplikasi".`,
         'ok'
       );
     } else {
@@ -380,6 +406,7 @@ function installMenuTransitionEffects(): void {
 
 function isVisitorSession(): boolean {
   try {
+    if (!getStoredSessionToken()) return true;
     const keys = ['laporanTim_session', 'fms_mhkn_session_v1'];
     for (const key of keys) {
       const raw = localStorage.getItem(key);

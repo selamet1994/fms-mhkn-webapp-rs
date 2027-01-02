@@ -1,4 +1,4 @@
-// Test feedback riwayat + pool pengingat admin + huruf pembahasan (Rev.35, 2027-01-02).
+// Test feedback riwayat + pool pengingat admin + huruf pembahasan (Rev.36, 2027-01-02).
 // Jalankan: node tests/quiz-feedback-history.test.cjs
 const assert = require('assert');
 const fs = require('fs');
@@ -54,7 +54,7 @@ const ctx = {
 };
 vm.createContext(ctx);
 const fns = [
-  'quizBuiltinId_', 'quizBuiltinDisabled_', 'quizQuestionStatus_', 'quizQuestionActive_',
+  'quizBuiltinId_', 'quizBuiltinDisabled_', 'quizQuestionStatus_', 'quizQuestionActive_', 'quizNormalizeTeam_', 'quizClampWeekNumber_',
   'quizHashSeed_', 'quizSeededRandom_', 'quizShuffledIndices_', 'quizAnswerKeyMap_',
   'quizExplanationForDisplay_', 'quizFeedbackForSubmission_', 'filterQuizSubmissionsForSession_',
   'quizRotationCatalog_', 'quizAdminReminderSummary_',
@@ -192,10 +192,10 @@ check('huruf pembahasan dipetakan ke label tampil untuk semua urutan acak', () =
   assert.strictEqual((gas.match(/quizExplanationForDisplay_\(key\.explanation, order\)/g) || []).length, 2);
 });
 
-check('backend Rev.35, RPC feedback terdaftar, cache v92', () => {
-  assert.ok(gas.includes("const BACKEND_API_VERSION_ = 'Rev.35';"));
+check('backend Rev.36, RPC feedback terdaftar, cache v93', () => {
+  assert.ok(gas.includes("const BACKEND_API_VERSION_ = 'Rev.36';"));
   assert.ok(gas.includes('getWeeklyQuizFeedback: getWeeklyQuizFeedback'));
-  assert.ok(sw.includes('v92-kuis-huruf-pembahasan'));
+  assert.ok(sw.includes('v93-kuis-semua-akun-lock-timeout'));
   assert.ok(mainTs.includes('registration.update()'), 'cek update SW tiap buka');
   assert.ok(mainTs.includes('controllerchange'), 'reload sekali saat SW baru aktif');
 });

@@ -48,6 +48,8 @@ const backendCtx = {
 vm.createContext(backendCtx);
 vm.runInContext(
   [
+    extractFn(gas, 'quizNormalizeTeam_'),
+    extractFn(gas, 'quizClampWeekNumber_'),
     extractFn(gas, 'quizHashSeed_'),
     extractFn(gas, 'quizRotationHistory_'),
     extractFn(gas, 'quizRotationSelect_'),
@@ -208,6 +210,7 @@ vm.runInContext(
     extractFn(app, '_fmsQuizRotationHistory', 530000),
     extractFn(app, '_fmsQuizRotationSelect', 530000),
     extractFn(app, '_fmsQuizAdminReminder', 530000),
+    extractFn(app, 'rp', 530000),
     extractFn(app, 'lp', 530000),
     extractFn(app, 'Kp', 530000),
   ].join('\n'),

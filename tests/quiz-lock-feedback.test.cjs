@@ -53,7 +53,7 @@ const gasCtx = {
 vm.createContext(gasCtx);
 const gasFns = [
   'quizBuiltinId_', 'quizBuiltinDisabled_', 'quizQuestionStatus_', 'quizQuestionActive_',
-  'quizNormalizeStatusInput_', 'quizTeamForProfile_', 'quizNormalizeQuestionText_',
+  'quizNormalizeStatusInput_', 'quizNormalizeTeam_', 'quizClampWeekNumber_', 'quizValidWeekKey_', 'quizAnswersEqual_', 'quizTeamForProfile_', 'quizNormalizeQuestionText_',
   'quizQuestionSimilarity_', 'quizFindSimilarQuestion_', 'sanitizeQuizQuestionsForSession_',
   'publicBuiltinQuizTuples_', 'quizHashSeed_', 'quizSeededRandom_', 'quizShuffledIndices_',
   'quizAnswerKeyMap_', 'quizLockDefaultConfig_', 'quizLockEffectiveAtMs_',
@@ -151,7 +151,10 @@ check('pemetaan tim profil hati-hati', () => {
   assert.strictEqual(gasCtx.quizTeamForProfile_('', 'Teknisi Lapangan'), 'FMS');
   // Sesi lama/profil belum jelas tidak ditolak: teknisi umum masuk FMS.
   assert.strictEqual(gasCtx.quizTeamForProfile_('', ''), 'FMS');
-  assert.strictEqual(gasCtx.quizTeamForProfile_('FMS BIOMEDIS', ''), 'FMS');
+  assert.strictEqual(gasCtx.quizTeamForProfile_('FMS BIOMEDIS', ''), 'BIOMEDIS');
+  assert.strictEqual(gasCtx.quizTeamForProfile_('BIOMEDIK', ''), 'BIOMEDIS');
+  assert.strictEqual(gasCtx.quizTeamForProfile_('ELEKTROMEDIK', ''), 'BIOMEDIS');
+  assert.strictEqual(gasCtx.quizTeamForProfile_('', 'Teknisi Elektromedik'), 'BIOMEDIS');
   assert.strictEqual(gasCtx.quizTeamForProfile_('', 'Teknisi Biomedis'), 'BIOMEDIS');
 });
 
@@ -228,11 +231,11 @@ check('periode minggu server WIB', () => {
 check('daftar RPC darurat lock', () => {
   for (const fn of ['healthCheck', 'getBootstrapConfig', 'authenticateUser', 'getQuizLockStatus',
     'saveWeeklyQuizSubmission', 'updateOwnProfile', 'saveReport', 'uploadPhotoToDrive',
-    'importPortalTicketsBatch', 'updatePortalTicketAction', 'syncTiketDariGmail', 'getCoreData']) {
+    'updatePortalTicketAction', 'getCoreData']) {
     assert.strictEqual(gasCtx.quizLockRpcAllowed_(fn, []), true, fn);
   }
   for (const fn of ['saveDailyChecklistRecord', 'saveInventoryItem', 'savePpmCategoryYear',
-    'deleteReport', 'saveWeeklyQuizQuestion', 'getHistoricalDailyChecklist', 'askFmsAiAgent']) {
+    'deleteReport', 'saveWeeklyQuizQuestion', 'getHistoricalDailyChecklist', 'askFmsAiAgent', 'getHistoricalReports', 'appendAuditLog', 'importPortalTicketsBatch', 'syncTiketDariGmail']) {
     assert.strictEqual(gasCtx.quizLockRpcAllowed_(fn, []), false, fn);
   }
   assert.strictEqual(gasCtx.quizLockRpcAllowed_('getModuleData', ['sdm']), true);
@@ -304,10 +307,10 @@ check('mock status server: belum kuis terkunci, sudah kuis terbuka, admin bebas,
   const weekKey = gasCtx.quizCurrentWeekKey_(Date.now());
   let subs = [];
   gasCtx.readWeeklyQuizSubmissionsFromSheet_ = () => subs;
+  vm.runInContext(extractFn(gas, 'normalizeUserStatus_'), gasCtx);
   vm.runInContext(extractFn(gas, 'readQuizLockConfig_'), gasCtx);
   vm.runInContext(extractFn(gas, 'quizLockStatusForSession_'), gasCtx);
   const status = (session) => {
-    gasCtx.__currentQuizLockStatus_ = null;
     return gasCtx.quizLockStatusForSession_(session, {});
   };
 

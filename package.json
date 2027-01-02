@@ -15,7 +15,8 @@
     "test:ppm-timer": "node tests/ppm-timer.test.cjs",
     "test:tugas-muat": "node tests/tugas-saya-muat-data.test.cjs",
     "test:kartu-ceklis": "node tests/kartu-ceklis-sudah-belum.test.cjs",
-    "test:nav-tugas": "node tests/nav-tugas-saya.test.cjs"
+    "test:nav-tugas": "node tests/nav-tugas-saya.test.cjs",
+    "test:quiz": "node tests/quiz-lock-feedback.test.cjs && node tests/quiz-rotation-admin-reminder.test.cjs && node tests/quiz-feedback-history.test.cjs && node tests/quiz-submit-tojson.test.cjs && node tests/quiz-all-accounts.test.cjs && node tests/guest-login-disabled.test.cjs"
   },
   "dependencies": {
     "qrcode": "^1.5.4",
