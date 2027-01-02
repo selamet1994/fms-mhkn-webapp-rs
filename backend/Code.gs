@@ -1,10 +1,10 @@
 /**
  * FMS Mayapada Hospital Kuningan (FMS MHKN) Backend Script — Hybrid REST API Edition
- * Versi Terbaru: Rev.33 (Kuis Mingguan: feedback server, lock aman nonaktif, rotasi anti-ulang, pengingat admin, peta SPO)
+ * Versi Terbaru: Rev.34 (Kuis Mingguan: feedback riwayat server, teknisi umum pool FMS, pengingat approve System Ops, lock aman nonaktif)
  * Catatan: 100% kompatibel dengan 5 file Spreadsheet & folder Google Drive yang sudah ada (tanpa migrasi data).
  */
 const APP_TIMEZONE_ = 'Asia/Jakarta';
-const BACKEND_API_VERSION_ = 'Rev.33';
+const BACKEND_API_VERSION_ = 'Rev.34';
 // Set ke true jika dokumen sensitif (SPO, As-Built Drawing, Berita Acara Vendor) ingin dibatasi privat (tidak ANYONE_WITH_LINK).
 const SENSITIVE_DOC_PRIVATE_MODE = false;
 const BACKUP_DRIVE_ROOT_NAME = 'Backup_FMS_MHKN';
@@ -1292,16 +1292,32 @@ function resolveActorRole_(actorRoleOrToken) {
   return requireVerifiedSession_(actorRoleOrToken).role;
 }
 
-function filterQuizSubmissionsForSession_(list, verifiedSession) {
+function filterQuizSubmissionsForSession_(list, verifiedSession, ss) {
   if (!Array.isArray(list)) return [];
-  if (verifiedSession && verifiedSession.role === 'ADMIN') {
-    return list;
+  var ownUser = verifiedSession && verifiedSession.username
+    ? String(verifiedSession.username).trim().toLowerCase() : '';
+  // [Kuis 2027-01-02 Rev.34] Feedback resmi riwayat: submission milik akun
+  // yang login (termasuk admin atas namanya sendiri) dilengkapi quizFeedback
+  // yang dihitung ulang server dari answers tersimpan, agar pembahasan tetap
+  // tampil setelah muat ulang. Submission orang lain tidak diberi kunci.
+  function withOwnFeedback(item) {
+    if (!ss || !ownUser) return item;
+    if (String(item.username || '').trim().toLowerCase() !== ownUser) return item;
+    if (!item.answers || typeof item.answers !== 'object') return item;
+    var copy = {};
+    for (var k in item) {
+      if (Object.prototype.hasOwnProperty.call(item, k)) copy[k] = item[k];
+    }
+    copy.quizFeedback = quizFeedbackForSubmission_(ss, item);
+    return copy;
   }
-  var ownUser = verifiedSession && verifiedSession.username ? verifiedSession.username : '';
+  if (verifiedSession && verifiedSession.role === 'ADMIN') {
+    return list.map(withOwnFeedback);
+  }
   return list.map(function (item) {
     var isOwn = ownUser && String(item.username || '').trim().toLowerCase() === ownUser;
     if (isOwn) {
-      return item;
+      return withOwnFeedback(item);
     }
     return {
       id: item.id,
@@ -2833,7 +2849,8 @@ function getModuleData(moduleGroup, sessionToken) {
       technicalMeetings: readTechnicalMeetingsFromSheet_(ss),
       weeklyQuizSubmissions: filterQuizSubmissionsForSession_(
         readWeeklyQuizSubmissionsFromSheet_(ss),
-        verifiedSession
+        verifiedSession,
+        ss
       ),
       weeklyQuizQuestions: sanitizeQuizQuestionsForSession_(
         readWeeklyQuizQuestionsFromSheet_(ss),
@@ -2886,7 +2903,8 @@ function getAllData(sessionToken) {
       portalTickets: filteredCore.portalTickets,
       weeklyQuizSubmissions: filterQuizSubmissionsForSession_(
         readWeeklyQuizSubmissionsFromSheet_(ss),
-        verifiedSession
+        verifiedSession,
+        ss
       ),
       weeklyQuizQuestions: sanitizeQuizQuestionsForSession_(
         readWeeklyQuizQuestionsFromSheet_(ss),
@@ -2933,7 +2951,8 @@ function getAllData(sessionToken) {
     portalTickets: core.portalTickets,
     weeklyQuizSubmissions: filterQuizSubmissionsForSession_(
       readWeeklyQuizSubmissionsFromSheet_(ss),
-      verifiedSession
+      verifiedSession,
+      ss
     ),
     weeklyQuizQuestions: sanitizeQuizQuestionsForSession_(
       readWeeklyQuizQuestionsFromSheet_(ss),
@@ -8058,6 +8077,7 @@ function getRpcAllowlist_() {
     getQuizLockStatus: getQuizLockStatus,
     getQuizRotationPlan: getQuizRotationPlan,
     getQuizAdminReminder: getQuizAdminReminder,
+    getWeeklyQuizFeedback: getWeeklyQuizFeedback,
     getQuizLockConfig: getQuizLockConfig,
     saveQuizLockConfig: saveQuizLockConfig,
     saveWeeklyQuizQuestion: saveWeeklyQuizQuestion,
@@ -12270,6 +12290,8 @@ var QUIZ_LOCK_ALLOWED_RPC_ = {
   getQuizLockStatus: true,
   getQuizRotationPlan: true,
   saveWeeklyQuizSubmission: true,
+  getWeeklyQuizFeedback: true,
+  getQuizAdminReminder: true,
   updateOwnProfile: true,
   getCoreData: true,
   getAllData: true,
@@ -12512,6 +12534,60 @@ function quizAnswerKeyMap_(ss) {
   return map;
 }
 
+// Feedback resmi untuk submission yang SUDAH tersimpan (riwayat): dihitung
+// ulang dari answers + urutan opsi acak yang sama seperti saat submit,
+// sehingga pembahasan bisa dimuat ulang kapan pun tanpa submit baru.
+function quizFeedbackForSubmission_(ss, item) {
+  if (!item || !item.answers || typeof item.answers !== 'object') return [];
+  var team = String(item.team || 'FMS').trim().toUpperCase() === 'BIOMEDIS' ? 'BIOMEDIS' : 'FMS';
+  var weekKey = String(item.weekKey || '').trim();
+  var username = String(item.username || '').trim().toLowerCase();
+  var keyMap = quizAnswerKeyMap_(ss);
+  var feedback = [];
+  Object.keys(item.answers).forEach(function (qid) {
+    var ansVal = Number(item.answers[qid]);
+    var key = keyMap[qid];
+    if (!key || key.team !== team || !Number.isInteger(ansVal)) return;
+    var order = quizShuffledIndices_(
+      key.optionCount,
+      'mhkn-quiz-opt::' + weekKey + '::' + team + '::' + username + '::' + qid
+    );
+    var correctDisplayIndex = order.indexOf(key.correctIndex);
+    feedback.push({
+      id: qid,
+      selectedDisplayIndex: ansVal,
+      selectedOriginalIndex: ansVal >= 0 && ansVal < order.length ? order[ansVal] : null,
+      correctDisplayIndex: correctDisplayIndex,
+      correctOriginalIndex: key.correctIndex,
+      isCorrect: ansVal === correctDisplayIndex,
+      explanation: String(key.explanation || '')
+    });
+  });
+  return feedback;
+}
+
+// RPC feedback riwayat milik akun login untuk satu periode/tim.
+function getWeeklyQuizFeedback(weekKey, team, actorRole) {
+  var session = requireVerifiedSession_(actorRole || '');
+  var ss = getSpreadsheet_();
+  var wantedWeek = String(weekKey || '').trim();
+  var wantedTeam = String(team || 'FMS').trim().toUpperCase() === 'BIOMEDIS' ? 'BIOMEDIS' : 'FMS';
+  var subs = readWeeklyQuizSubmissionsFromSheet_(ss);
+  var mine = null;
+  for (var i = 0; i < subs.length; i++) {
+    if (String(subs[i].username || '').trim().toLowerCase() === String(session.username).toLowerCase() &&
+        String(subs[i].weekKey || '') === wantedWeek &&
+        String(subs[i].team || 'FMS') === wantedTeam) { mine = subs[i]; break; }
+  }
+  if (!mine) return { ok: true, found: false, quizFeedback: [] };
+  return {
+    ok: true, found: true, weekKey: wantedWeek, team: wantedTeam,
+    score: mine.score, correctCount: mine.correctCount,
+    totalQuestions: mine.totalQuestions,
+    quizFeedback: quizFeedbackForSubmission_(ss, mine)
+  };
+}
+
 function getQuizSubmitterProfile_(ss, username) {
   var sheet = ss.getSheetByName(SHEET_USERS);
   if (!sheet || sheet.getLastRow() <= 1) return null;
@@ -12731,7 +12807,8 @@ function saveWeeklyQuizSubmission(sub, actorRole) {
       quizLock: (function () { __currentQuizLockStatus_ = null; return quizLockStatusForSession_(session, ss); })(),
       weeklyQuizSubmissions: filterQuizSubmissionsForSession_(
         readWeeklyQuizSubmissionsFromSheet_(ss),
-        session
+        session,
+        ss
       )
     };
   } finally {

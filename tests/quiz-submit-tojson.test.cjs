@@ -21,7 +21,7 @@ assert.ok(
   bridge.includes("prop === 'toJSON' || prop === 'then' || prop === 'catch' || prop === 'finally'"),
   'Proxy runner harus menolak properti serialisasi/Promise'
 );
-assert.ok(sw.includes('v89-kuis-teknisi-umum-tojson-fix'), 'cache harus naik ke v89');
+assert.ok(sw.includes('v90-kuis-feedback-riwayat-pengingat'), 'cache harus naik ke v90');
 
 function makeRunner(calls) {
   return new Proxy({}, {

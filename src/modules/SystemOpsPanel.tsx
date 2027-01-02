@@ -74,8 +74,12 @@ const SystemOpsPanel: React.FC<SystemOpsPanelProps> = ({ onClose, onRefreshBmkg 
     draftTotal: number;
     needsReview?: boolean;
     poolLow?: boolean;
-    teams?: Record<string, { draftTotal?: number; activeTotal?: number; poolLow?: boolean }>;
+    teams?: Record<
+      string,
+      { draftTotal?: number; activeTotal?: number; minRemainingUnseen?: number; poolLow?: boolean }
+    >;
   } | null>(null);
+  const [quizReminderError, setQuizReminderError] = useState<string>('');
 
   const loadStatus = async () => {
     setLoading(true);
@@ -98,9 +102,17 @@ const SystemOpsPanel: React.FC<SystemOpsPanelProps> = ({ onClose, onRefreshBmkg 
         const reminderRes = await callGas<{ ok: boolean; reminder?: typeof quizAdminReminder }>(
           'getQuizAdminReminder'
         );
-        if (reminderRes?.reminder) setQuizAdminReminder(reminderRes.reminder);
-      } catch {
-        // Pengingat approve bersifat tambahan; kegagalannya tidak memblokir panel.
+        if (reminderRes?.reminder) {
+          setQuizAdminReminder(reminderRes.reminder);
+          setQuizReminderError('');
+        } else {
+          setQuizReminderError('Respons pengingat approve kuis kosong dari backend.');
+        }
+      } catch (err) {
+        // Tampilkan kegagalan apa adanya agar tidak diam-diam hilang.
+        setQuizReminderError(
+          err instanceof Error ? err.message : 'Pengingat approve kuis gagal dimuat dari backend.'
+        );
       }
       if (res?.aiAgent) {
         setAiCfg({
@@ -826,14 +838,23 @@ const SystemOpsPanel: React.FC<SystemOpsPanelProps> = ({ onClose, onRefreshBmkg 
               {busyAction === 'quiz-lock' ? 'Menyimpan...' : 'Simpan Konfigurasi Lock'}
             </button>
           </div>
-          {quizAdminReminder && (
+          {quizAdminReminder ? (
             <div className="fms-ops-email-meta" style={{ marginTop: 10 }}>
               <strong>Pengingat approve kuis:</strong> {quizAdminReminder.draftTotal} soal draft menunggu
               approve admin (FMS {quizAdminReminder.teams?.FMS?.draftTotal ?? 0}, Biomedis{' '}
-              {quizAdminReminder.teams?.BIOMEDIS?.draftTotal ?? 0}). Pool aktif FMS{' '}
-              {quizAdminReminder.teams?.FMS?.activeTotal ?? '-'} soal, Biomedis{' '}
-              {quizAdminReminder.teams?.BIOMEDIS?.activeTotal ?? '-'} soal.
+              {quizAdminReminder.teams?.BIOMEDIS?.draftTotal ?? 0}). Pool aktif total (bawaan+custom) FMS{' '}
+              {quizAdminReminder.teams?.FMS?.activeTotal ?? '-'} soal (sisa belum pernah tersedikit{' '}
+              {quizAdminReminder.teams?.FMS?.minRemainingUnseen ?? '-'}), Biomedis{' '}
+              {quizAdminReminder.teams?.BIOMEDIS?.activeTotal ?? '-'} soal (sisa belum pernah tersedikit{' '}
+              {quizAdminReminder.teams?.BIOMEDIS?.minRemainingUnseen ?? '-'}).
               {quizAdminReminder.poolLow ? ' Pool soal hampir habis, segera approve soal layak.' : ''}
+            </div>
+          ) : (
+            <div className="fms-ops-email-meta" style={{ marginTop: 10 }}>
+              <strong>Pengingat approve kuis:</strong>{' '}
+              {quizReminderError
+                ? `gagal dimuat — ${quizReminderError}`
+                : 'memuat jumlah draft menunggu approve…'}
             </div>
           )}
           <div className="fms-ops-email-meta" style={{ marginTop: 6 }}>
