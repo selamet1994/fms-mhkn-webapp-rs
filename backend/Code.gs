@@ -11677,9 +11677,10 @@ function quizNormalizeStatusInput_(raw, fallback) {
   return fallback;
 }
 
-// Pemetaan profil akun -> tim kuis. Hati-hati: hanya sinyal jelas yang
-// dipetakan; ambigu/kosong (mis. tim='SHIFT' saja) mengembalikan null agar
-// peserta diminta verifikasi ke admin, bukan ditebak.
+// Pemetaan profil akun -> tim kuis. Keputusan Selamet Efendi 2027-01-02:
+// teknisi umum aktif tetap masuk pool FMS umum, tidak perlu tim khusus.
+// Profil eksplisit Biomedis tetap pool Biomedis; konflik eksplisit
+// FMS+Biomedis tetap null agar tidak bisa memilih tim sembarangan.
 function quizTeamForProfile_(tim, jabatan) {
   var text = (' ' + String(tim || '') + ' ' + String(jabatan || '') + ' ')
     .toUpperCase()
@@ -11688,8 +11689,10 @@ function quizTeamForProfile_(tim, jabatan) {
     text.indexOf(' ALAT KESEHATAN ') !== -1;
   var isFms = / (FMS|FMSGA|HVAC|MEP|SIPIL|PLUMBING|UTILITAS|GEDUNG|FASILITAS|ELECTRIKAL|ELEKTRIKAL|ELECTRICAL|LISTRIK|MEKANIKAL|MECHANICAL) /.test(text) ||
     text.indexOf(' FACILITY ') !== -1;
+  var isGeneralTechnician = / (TEKNISI|TECHNICIAN|LAPANGAN|UMUM|SHIFT|STAFF|STAF) /.test(text);
   if (isBio && !isFms) return 'BIOMEDIS';
   if (isFms && !isBio) return 'FMS';
+  if (isGeneralTechnician && !isBio && !isFms) return 'FMS';
   return null;
 }
 
@@ -12522,7 +12525,8 @@ function getQuizSubmitterProfile_(ss, username) {
         nama: String(isNewSchema ? (rows[i][1] || target) : (rows[i][3] || target)).trim(),
         nik: isNewSchema ? String(rows[i][2] || '') : '',
         tim: String(isNewSchema ? (rows[i][9] || '') : (rows[i][4] || '')).trim(),
-        jabatan: isNewSchema ? String(rows[i][6] || '').trim() : ''
+        jabatan: isNewSchema ? String(rows[i][6] || '').trim() : '',
+        status: isNewSchema ? String(rows[i][7] || '').trim() : 'Aktif'
       };
     }
   }
@@ -12571,6 +12575,9 @@ function saveWeeklyQuizSubmission(sub, actorRole) {
     // bisa mencatat skor tim lain; profil yang tidak jelas ditolak dengan
     // pesan verifikasi (tidak ditebak). Admin/owner boleh kedua tim.
     var profileTeam = profile ? quizTeamForProfile_(profile.tim, profile.jabatan) : null;
+    if (profile && /^nonaktif$/i.test(String(profile.status || ''))) {
+      throw new Error('Akun Anda berstatus Nonaktif. Hubungi Kepala Unit FMS.');
+    }
     if (session.role !== 'ADMIN' && !isOwnerSession) {
       if (!profileTeam) {
         throw new Error(

@@ -143,7 +143,10 @@ check('pemetaan tim profil hati-hati', () => {
   assert.strictEqual(gasCtx.quizTeamForProfile_('BIOMEDIS', 'Teknisi'), 'BIOMEDIS');
   assert.strictEqual(gasCtx.quizTeamForProfile_('HVAC', ''), 'FMS');
   assert.strictEqual(gasCtx.quizTeamForProfile_('FMS', 'Kepala Unit FMS'), 'FMS');
-  assert.strictEqual(gasCtx.quizTeamForProfile_('SHIFT', 'Teknisi'), null);
+  assert.strictEqual(gasCtx.quizTeamForProfile_('SHIFT', 'Teknisi'), 'FMS');
+  assert.strictEqual(gasCtx.quizTeamForProfile_('', 'Teknisi Lapangan'), 'FMS');
+  assert.strictEqual(gasCtx.quizTeamForProfile_('', 'Teknisi Umum'), 'FMS');
+  assert.strictEqual(gasCtx.quizTeamForProfile_('BIOMEDIS', 'Teknisi Lapangan'), 'BIOMEDIS');
   assert.strictEqual(gasCtx.quizTeamForProfile_('', ''), null);
   assert.strictEqual(gasCtx.quizTeamForProfile_('FMS BIOMEDIS', ''), null);
 });
@@ -258,7 +261,10 @@ check('pool frontend hanya APPROVED aktif (draft/nonaktif keluar)', () => {
   const adminList = appCtx.ip(1, 'FMS', custom, true);
   assert.strictEqual(adminList.length, 6, 'admin melihat semua untuk approve/reject');
   assert.strictEqual(appCtx._fmsQuizTeamForProfile('BIOMEDIS', ''), 'BIOMEDIS');
-  assert.strictEqual(appCtx._fmsQuizTeamForProfile('SHIFT', ''), null);
+  assert.strictEqual(appCtx._fmsQuizTeamForProfile('SHIFT', 'Teknisi Lapangan'), 'FMS');
+  assert.strictEqual(appCtx._fmsQuizTeamForProfile('', 'Teknisi Lapangan'), 'FMS');
+  assert.strictEqual(appCtx._fmsQuizTeamForProfile('BIOMEDIS', 'Teknisi Lapangan'), 'BIOMEDIS');
+  assert.strictEqual(appCtx._fmsQuizTeamForProfile('', ''), null);
 });
 
 check('builtin-quiz.json publik tanpa kunci', () => {

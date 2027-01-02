@@ -216,6 +216,11 @@ function createRunnerProxy(
     {
       get(_target, prop: string | symbol) {
         if (typeof prop !== 'string') return undefined;
+        // JSON.stringify/Promise memeriksa properti ini. Jangan ubah menjadi RPC:
+        // runner bukan data dan bukan thenable.
+        if (prop === 'toJSON' || prop === 'then' || prop === 'catch' || prop === 'finally') {
+          return undefined;
+        }
         if (prop === 'withSuccessHandler') {
           return (cb: SuccessCallback) => createRunnerProxy(cb, onFailure, userObject);
         }

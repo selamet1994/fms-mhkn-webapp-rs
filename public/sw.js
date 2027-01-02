@@ -1,5 +1,5 @@
 /* © 2026 Selamet Efendi MHKN. Hak cipta dilindungi. Dilarang menghapus, mengubah, atau mengklaim kepemilikan tanpa izin pembuat. Pembuat: Selamet Efendi MHKN. */
-const CACHE_NAME = 'fms-mhkn-shell-v87-kuis-rotasi-pengingat-admin';
+const CACHE_NAME = 'fms-mhkn-shell-v89-kuis-teknisi-umum-tojson-fix';
 const PRECACHE_URLS = [
   './',
   './index.html',
