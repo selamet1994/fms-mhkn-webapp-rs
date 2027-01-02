@@ -1,5 +1,5 @@
 /* © 2026 Selamet Efendi MHKN. Hak cipta dilindungi. Dilarang menghapus, mengubah, atau mengklaim kepemilikan tanpa izin pembuat. Pembuat: Selamet Efendi MHKN. */
-const CACHE_NAME = 'fms-mhkn-shell-v90-kuis-feedback-riwayat-pengingat';
+const CACHE_NAME = 'fms-mhkn-shell-v91-kuis-feedback-normalizer';
 const PRECACHE_URLS = [
   './',
   './index.html',

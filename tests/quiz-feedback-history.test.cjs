@@ -111,6 +111,49 @@ check('frontend memakai quizFeedback riwayat dan label pool total jelas', () => 
   assert.ok(app.includes('pool aktif total (bawaan+custom)'), 'label pool total di halaman kuis');
 });
 
+check('normalizer frontend mempertahankan quizFeedback payload server (riwayat live)', () => {
+  // Reproduksi persis hidrasi live: payload server -> pp() -> state Me.
+  // Sebelum fix, pp() membuang quizFeedback sehingga pembahasan kosong
+  // walau server Rev.34 sudah mengirimnya.
+  const start = app.indexOf('function pp(e){let t=e');
+  assert(start >= 0, 'normalizer submission pp tidak ditemukan');
+  let i = app.indexOf('{', start);
+  let depth = 0;
+  let ppSrc = '';
+  for (let j = i; j < app.length; j++) {
+    if (app[j] === '{') depth++;
+    else if (app[j] === '}') {
+      depth--;
+      if (depth === 0) { ppSrc = app.slice(start, j + 1); break; }
+    }
+  }
+  const feCtx = {
+    ep: (w) => ({ month: w.slice(0, 7), weekNumber: Number(w.slice(-1)) }),
+    $f: (m, w) => `${m}-W${w}`,
+  };
+  vm.createContext(feCtx);
+  vm.runInContext(ppSrc, feCtx);
+  const live = {
+    id: 'quiz-2027-01-W1-fms-selamet', weekKey: '2027-01-W1', month: '2027-01',
+    weekNumber: 1, team: 'FMS', username: 'selamet', nama: 'Selamet Efendi',
+    correctCount: 3, totalQuestions: 5, score: 60,
+    answers: { 'fms-w1-q3': 2, 'fms-w1-q4': 3 },
+    submittedAt: '2027-01-02T07:43:00.000Z', createdAt: 1798875780000,
+    quizFeedback: [
+      { id: 'fms-w1-q3', selectedDisplayIndex: 2, selectedOriginalIndex: 1, correctDisplayIndex: 2, correctOriginalIndex: 1, isCorrect: true, explanation: 'Pembahasan resmi server soal 3.' },
+      { id: 'fms-w1-q4', selectedDisplayIndex: 3, selectedOriginalIndex: 0, correctDisplayIndex: 1, correctOriginalIndex: 2, isCorrect: false, explanation: 'Pembahasan resmi server soal 4.' },
+    ],
+  };
+  const normalized = feCtx.pp(live);
+  assert.ok(Array.isArray(normalized.quizFeedback), 'quizFeedback tidak boleh dibuang normalizer');
+  assert.strictEqual(normalized.quizFeedback.length, 2);
+  assert.strictEqual(normalized.quizFeedback[0].explanation, 'Pembahasan resmi server soal 3.');
+  assert.strictEqual(normalized.quizFeedback[1].isCorrect, false);
+  // Fallback komponen membaca Me.quizFeedback hasil normalisasi ini.
+  const byId = Object.fromEntries(normalized.quizFeedback.map((f) => [f.id, f]));
+  assert.ok(byId['fms-w1-q4'].explanation.includes('soal 4'));
+});
+
 check('System Ops menampilkan pengingat atau error-nya, bukan diam', () => {
   assert.ok(panel.includes('Pengingat approve kuis'));
   assert.ok(panel.includes('quizReminderError'));
@@ -119,10 +162,10 @@ check('System Ops menampilkan pengingat atau error-nya, bukan diam', () => {
   assert.ok(panel.includes('minRemainingUnseen'));
 });
 
-check('backend Rev.34, RPC feedback terdaftar, cache v90', () => {
+check('backend Rev.34, RPC feedback terdaftar, cache v91', () => {
   assert.ok(gas.includes("const BACKEND_API_VERSION_ = 'Rev.34';"));
   assert.ok(gas.includes('getWeeklyQuizFeedback: getWeeklyQuizFeedback'));
-  assert.ok(sw.includes('v90-kuis-feedback-riwayat-pengingat'));
+  assert.ok(sw.includes('v91-kuis-feedback-normalizer'));
 });
 
 console.log(`\n${passed} test feedback riwayat lulus.`);
